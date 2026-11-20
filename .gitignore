@@ -1,0 +1,31 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Lokale KI-Daten, Shards, Checkpoints & SQLite-DB
+data/
+checkpoints/
+exports/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.db
+*.db-shm
+*.db-wal
+
+# Web-UI
+web/node_modules/
+web/dist/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
