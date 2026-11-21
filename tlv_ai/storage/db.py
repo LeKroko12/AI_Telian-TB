@@ -332,6 +332,27 @@ class Database:
             cur = conn.execute("DELETE FROM checkpoints WHERE id = ?", (ckpt_id,))
             return cur.rowcount > 0
 
+    def relocate_checkpoints(self, checkpoints_dir: Path) -> int:
+        """Biegt Checkpoint-Pfade auf ``checkpoints_dir`` um, wenn das Projekt verschoben/installiert wurde."""
+        fixed = 0
+        with self.connection() as conn:
+            rows = conn.execute("SELECT id, path, tokenizer_path FROM checkpoints").fetchall()
+            for row in rows:
+                old = Path(row["path"])
+                if old.exists():
+                    continue
+                candidate = Path(checkpoints_dir) / old.name
+                if not candidate.exists():
+                    continue
+                tok = Path(row["tokenizer_path"])
+                new_tok = candidate / tok.name if tok.parent == old or not tok.exists() else tok
+                conn.execute(
+                    "UPDATE checkpoints SET path = ?, tokenizer_path = ? WHERE id = ?",
+                    (str(candidate), str(new_tok), row["id"]),
+                )
+                fixed += 1
+        return fixed
+
     @staticmethod
     def _row_to_checkpoint(row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
@@ -484,6 +505,11 @@ class Database:
     def delete_conversation(self, conv_id: str) -> bool:
         with self.connection() as conn:
             cur = conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
+            return cur.rowcount > 0
+
+    def rename_conversation(self, conv_id: str, title: str) -> bool:
+        with self.connection() as conn:
+            cur = conn.execute("UPDATE conversations SET title = ? WHERE id = ?", (title.strip() or "Chat", conv_id))
             return cur.rowcount > 0
 
     def add_message(

@@ -1,214 +1,239 @@
-# Plan: AI_LM_TLV — Nächste Ausbaustufe (v3)
+# Plan: AI_LM_TLV — Ausbaustufe v3 (500 MB + Kritische Fixes + Agent & Benchmark)
 
 > [!NOTE]
-> Dieser Plan liegt auch im Projekt unter `NEXT_STEPS_PLAN.md`. Wenn dein Limit zurückgesetzt ist, reicht es, mir zu schreiben: **„Führe NEXT_STEPS_PLAN.md aus“**. Bei einem Wechsel in eine neue Unterhaltung enthält der Plan alles nötige an Kontext.
+> Dieser Plan ist **vollständig eigenständig** — auch in einer neuen Unterhaltung reicht der Satz: **„Führe `next_steps_plan.md` komplett aus“** (für einen automatisierten Lauf über Nacht gerne mit `/goal`).
 
-## Ausgangslage (Stand 20.11.2026, 21:00)
+---
 
-Der erste große Lauf (`small`, 67,2M Parameter) ist durchgelaufen:
+## Ausgangslage (Stand Commit `d1efe8f TLV-T-V_1`)
+
+Der erste große Lauf (`small`, 67,2M Parameter, RTX 4070 Laptop GPU 8 GB VRAM) ist abgeschlossen:
 
 | Checkpoint | Stage | Ergebnis |
 |---|---|---|
-| `pt-e4bce715-f3e` | Pre-Training, 3.500 Steps | bester Val-Loss **3,128** bei Step 2500, danach Anstieg auf **3,244** (Auswendiglernen) |
+| `pt-e4bce715-f3e` | Pre-Training, 3.500 Steps | bester Val-Loss **3,128** (Step 2500), danach Anstieg auf **3,244** (Overfitting auf 10,7M Tokens) |
 | `sft-2447f598-1fe` | Full SFT, 1.000 Steps | Train-Loss 0,18; **aktuell aktiv** |
 | `dpo-4b07eeee-f8e` | DPO, 60 Steps | Loss 0,000 auf nur 5 Paaren, kaum Wirkung |
 
-Benchmark: Trainingsfragen werden fast wörtlich korrekt beantwortet, neue Fragen („Hauptstadt von Frankreich?“) nicht. Der Agent ruft keine Werkzeuge auf.
-
-### Gemessene Ursachen
-
-1. **Zu wenige und unvollständige Daten.** Shards `corpus_v2_100mb` haben nur **10,7 Mio. Train-Tokens**. Das Modell hat sie etwa 5-mal gesehen. Die parallelen Downloads (3 Worker) sind bei Fehler 429 still gescheitert:
-
-   | Datei | Soll | Ist |
-   |---|---|---|
-   | `fineweb2_de_2900.txt` | 8.000 Artikel | 2.900 (8,5 MB) |
-   | `wikipedia_de_55.txt` | 1.800 Artikel | **55** (0,19 MB) |
-   | `wikipedia_en_994.txt` | 1.000 Artikel | 994 (23,4 MB) ✅ |
-   | `oasst1_de_en_sft_96.jsonl` | ~3.000 Dialoge | **96** |
-   | `python_code_*_8000` | 8.000 | 8.000 ✅ |
-
-2. **Agent-Prompt passt nicht zum Training.** Im Betrieb hängt `AgentEngine` eine Werkzeugliste an den System-Prompt (**473 Tokens** gemessen mit `tlv_v2_8k`, Chat-Prompt nur 67). Die SFT-Beispiele hatten einen kurzen, anderen Prompt und eine Sequenzlänge von **512**. Das Modell hat das Agent-Format also nie so gesehen, wie es im Betrieb ankommt.
-3. **SFT ohne Validierung und mit starker Wiederholung.** 45 Agent-Beispiele wurden 12-fach wiederholt, ohne Validierungsmessung. Auswendiglernen bleibt so unbemerkt.
-4. **DPO mit 5 Paaren** ist wirkungslos.
-5. **Kein Test gegen Auswendiglernen.** Die bisherigen Testfragen stehen fast alle wörtlich in den Trainingsdaten.
+**Festgelegte Entscheidungen für v3:**
+- **Datenmenge:** **~500 MB** (~120–150 Mio. Tokens, DE + EN + Python-Code + vollständiges OpenAssistant DE/EN + echte Workspace-Agent-Beispiele)
+- **Download-Strategie:** **Parquet-Direktdownload (`pyarrow`)** als schneller Hauptweg (~500 MB in < 1–2 Min., 0× Fehler 429) + sequenzieller `/rows`-Downloader mit `Retry-After` & `.partial`-Resume als Fallback
+- **Modell & Tokenizer:** **`small` (~67,2M Parameter)** ab `pt-e4bce715-f3e` weitertrainieren (Resume); **Tokenizer `data/tokenizers/tlv_v2_8k.json` bleibt unverändert!**
 
 ---
 
-## User Review Required
-
-> [!IMPORTANT]
-> **Tokenizer `tlv_v2_8k` bleibt unverändert.** Nur dann kann `pt-e4bce715-f3e` weitertrainiert werden (Resume). Ein neuer Tokenizer hieße: Pre-Training wieder von Null.
-
-> [!IMPORTANT]
-> **Zeitbedarf:** Downloads ca. 20–40 Min. (bewusst langsam, um Fehler 429 zu vermeiden), Shard-Bau ca. 5–15 Min., Pre-Training bei ~15.000 tok/s **ca. 2,5–3 Std.** für eine Epoche über ~135 Mio. Tokens, SFT ca. 30–45 Min. Gut geeignet für einen Lauf über Nacht (z. B. mit `/goal`).
-
-> [!WARNING]
-> **Erwartung:** Auch mit 500 MB Daten bleibt ein 67M-Modell klein. Realistisch sind flüssigere deutsche Sätze, weniger Unsinn, besseres Code-Format und funktionierende einfache Tool-Calls. Kein verlässliches Weltwissen auf dem Niveau großer Modelle. Die Hauptstadt-Frage ist ein guter Gradmesser.
-
-## Open Questions
-
-> [!IMPORTANT]
-> 1. **Datenmenge:** 200 MB (Pre-Training ca. 1 Std.) oder **500 MB (empfohlen, ca. 2,5–3 Std.)**? Platz auf `C:` (~183 GB frei) reicht in beiden Fällen.
-> 2. **Eigene Daten:** Soll ein eigener Ordner (Notizen, PDFs, Code) in denselben Lauf? Wenn ja: Pfad mitbringen.
-> 3. **Modellgröße:** Ich empfehle bei `small` (67M) zu bleiben und weiterzutrainieren. `base` (157M) lohnt erst ab deutlich über 1 GB Text.
-
----
-
-## Proposed Changes
+## Architektur & Ablauf (v3)
 
 ```mermaid
 flowchart LR
-    A["1. Downloader reparieren"] --> B["2. 200-500 MB laden"]
-    B --> C["3. Shards parallel bauen (tlv_v2_8k)"]
-    D["4. Agent-Prompt angleichen + Tool-SFT-Generator"] --> F
-    C --> E["5. Resume Pre-Training pt-e4bce715-f3e"]
-    E --> F["6. SFT mit Val-Split, seq_len 1024"]
-    F --> G["7. Held-out-Benchmark"]
-    G --> H["8. DPO erst ab 50 echten Korrekturen"]
+    A["1. Kritische Code-Fixes\n(25MB-Limit, Resume-LR, best/)"] --> B["2. Parquet-Downloader\n(~500 MB DE/EN/Code/Chat)"]
+    B --> C["3. Streaming + Multiprocessing\nShards (corpus_v3, tlv_v2_8k)"]
+    D["4. Einheitlicher Agent-Prompt\n(<250 Tok) + Workspace-Tool-SFT"] --> F
+    C --> E["5. Resume Pre-Training\npt-e4bce715-f3e (~1 Epoche)"]
+    E --> F["6. Full SFT (seq_len=1024,\nVal-Split, best/)"]
+    F --> G["7. Held-out-Benchmark\n(tlv eval bench)"]
+    G --> H["8. DPO erst ab >= 50 Paaren"]
 ```
-
-### 1. Robuster Korpus-Downloader
-
-#### [MODIFY] `tlv_ai/data/corpora.py`
-- `_fetch_hf_rows` wieder **sequenziell** (1 Request zur Zeit, ~0,3 s Pause), mit Backoff, der den `Retry-After`-Header beachtet (bis 8 Versuche, max. 60 s Wartezeit).
-- Fehlgeschlagene Seiten werden **nicht mehr still übersprungen**: Sie werden am Ende erneut versucht und im Ergebnis als `missing_pages` gemeldet.
-- Ergebnisse werden **direkt auf die Festplatte gestreamt** (eine Zeile pro Eintrag), statt 500 MB im RAM zu sammeln. Ein abgebrochener Download kann ab dem letzten Offset fortgesetzt werden (`.partial`-Datei + Offset in `*.progress.json`).
-- `OPEN_CORPUS_CATALOG`: `max_samples` anheben (FineWeb DE 100.000, Wikipedia DE/EN je 20.000, OpenAssistant alle ~85.000 Zeilen). Die `default_samples` bleiben klein, damit die Web-UI nicht versehentlich riesige Downloads startet.
-- OpenAssistant: Zeilen im ganzen Datensatz laden (Dialogbäume brauchen ihre Eltern-Nachrichten). Ziel sind **mehrere tausend** DE/EN-Dialoge statt 96.
-
-```python
-# Skizze: sequenzieller Abruf mit Retry-After
-for attempt in range(8):
-    resp = client.get(url, params=params)
-    if resp.status_code in (429, 500, 502, 503, 504):
-        wait = float(resp.headers.get("Retry-After", 2 ** attempt))
-        time.sleep(min(wait, 60.0))
-        continue
-    resp.raise_for_status()
-    break
-```
-
-#### [MODIFY] `tlv_ai/cli/main.py`
-- `tlv data fetch` zeigt einen Fortschrittsbalken (Rich) und meldet fehlende Seiten.
-
-### 2. Shard-Bau für große Korpora
-
-#### [MODIFY] `tlv_ai/data/shards.py`
-- Tokenisierung mit `multiprocessing.Pool` (ca. 8 Worker bei 16 Threads). Unser BPE-Encoder ist reines Python und würde bei 500 MB sonst sehr lange brauchen.
-- Blöcke werden direkt in Shard-Dateien geschrieben, statt alle Token-Listen im RAM zu halten.
-- Die Block-Deduplizierung (SHA-256) und der 95/5-Split bleiben wie sie sind.
-
-#### [MODIFY] `tlv_ai/cli/main.py` → `data build-shards`
-- Neue Option `--tokenizer` ist schon vorhanden. Neu kommt `--workers` dazu.
-
-### 3. Agent-Prompt zwischen Training und Betrieb angleichen
-
-#### [NEW] `tlv_ai/agent/prompts.py`
-Eine **einzige Quelle** für System-Prompts, die Engine **und** SFT-Generator gemeinsam nutzen:
-
-```python
-def build_system_prompt(mode: str, base_prompt: str = DEFAULT_SYSTEM_PROMPT) -> str:
-    if mode == "agent":
-        return f"{base_prompt}\n\n{compact_tool_instructions()}"
-    return base_prompt
-```
-
-- `compact_tool_instructions()` ist eine kürzere Werkzeugliste (Ziel **unter 250 Tokens** statt 473): Name, Argumente und ein kurzer Satz pro Werkzeug.
-
-#### [MODIFY] `tlv_ai/agent/engine.py`
-- `run_turn` nutzt `build_system_prompt(active_mode, cfg.system_prompt)` statt der eigenen Zusammensetzung.
-
-#### [MODIFY] `tlv_ai/data/corpora.py` → `_generate_agent_tool_sft`
-- Nutzt exakt `build_system_prompt("agent")`.
-- Erzeugt **mehrere hundert abwechslungsreiche Beispiele aus dem echten Workspace**: Es werden echte Dateien, Ordner und `grep`-Treffer aus `tlv_ai/` gelesen. Damit stimmen die Tool-Ergebnisse in den Trainingsdaten mit der Realität überein.
-- Verschiedene Formulierungen (DE/EN), mehrstufige Abläufe (`list_dir` → `read_file` → Antwort), abgelehnte Freigaben, und **Beispiele ohne Werkzeug** (z. B. Wissensfragen im Agent-Modus), damit das Modell lernt, *wann* es ein Werkzeug braucht.
-
-### 4. SFT mit Validierung und ohne Überwiederholung
-
-#### [MODIFY] `tlv_ai/training/sft.py`
-- Neues Feld `val_ratio` (Standard 0,05). Der Val-Loss wird alle N Schritte gemessen und gespeichert, so dass er im Training Studio als Kurve erscheint.
-- Optional `early_stop_patience`: Stopp, wenn der Val-Loss mehrfach hintereinander steigt. Der beste Checkpoint wird behalten.
-
-#### Neuer SFT-Mix (Skript statt Ad-hoc-Code)
-#### [NEW] `tlv_ai/data/sft_mix.py` + CLI `tlv data build-sft-mix`
-- Mischung mit maximal **2-facher** Wiederholung pro Quelle, z. B. ca. 40 % DE/EN-Chat (OpenAssistant), 30 % Agent (neu generiert), 30 % Python-Code.
-- **SFT-Sequenzlänge 1024** (Agent-Prompt + Gespräch passen sonst nicht hinein). Das ist beim `small`-Preset (max. 2048) möglich und passt mit Gradient-Checkpointing gut in 8 GB VRAM.
-
-### 5. Benchmark gegen Auswendiglernen
-
-#### [NEW] `tlv_ai/training/bench.py` + CLI `tlv eval bench <checkpoint>`
-- Feste Liste von ca. 30 Fragen, die **nicht** in den Trainingsdaten stehen: Allgemeinwissen DE/EN, kleine Code-Aufgaben, Agent-Aufgaben.
-- Einfache automatische Prüfungen: erwartete Stichworte (z. B. „Paris“), Code kompiliert (`compile()`), Agent erzeugt einen gültigen `<|tool_call|>` mit dem richtigen Werkzeug.
-- Ausgabe als Tabelle plus Gesamtwert und Speicherung als JSON unter `exports/bench/`, um Checkpoints vergleichen zu können.
-
-### 6. DPO-Schutz
-
-#### [MODIFY] `tlv_ai/training/dpo.py`
-- Warnung bzw. Abbruch bei **weniger als 50 Paaren** (mit Option `--force`).
-- Frühstopp, wenn die Belohnungsdifferenz gesättigt ist, statt bis Loss 0,000 weiterzulaufen.
-
-### 7. Kleinkram
-
-- **`tlv.exe` gesperrt:** Läuft `tlv serve`, kann `uv run` die Datei nicht ersetzen. Im README dokumentieren: vorher Server stoppen oder `.\.venv\Scripts\python.exe -m tlv_ai.cli.main …` verwenden.
-- **Runpy-Warnung** bei `python -m tlv_ai.cli.main`: `tlv_ai/__main__.py` hinzufügen, damit `python -m tlv_ai …` sauber funktioniert.
 
 ---
 
-## Ablauf mit Befehlen
+## Wichtige Hinweise
+
+> [!IMPORTANT]
+> **Tokenizer `tlv_v2_8k.json` NICHT neu trainieren!** Nur mit unverändertem Vokabular (`8.192` Tokens) lässt sich `pt-e4bce715-f3e` sauber per `--resume` fortsetzen.
+
+> [!IMPORTANT]
+> **Zeitbedarf (RTX 4070 Laptop GPU, 8 GB VRAM):**
+> - Parquet-Download (~500 MB): **ca. 1–3 Min.**
+> - Paralleler Shard-Bau (8 Worker): **ca. 5–12 Min.**
+> - Pre-Training (`small`, ~8.000 Steps × 16.384 Tokens ≈ 131 Mio. Tokens): **ca. 2,5–3 Std.**
+> - Full SFT (`seq_len=1024`, ~1.500 Steps, Val-Split): **ca. 30–45 Min.**
+
+> [!WARNING]
+> **Realistische Erwartung:** Ein 67M-Modell auf 500 MB erreicht deutlich flüssigeres Deutsch/Englisch, stabilen Python-Code und funktionierende einfache Tool-Calls (`list_dir`, `read_file`, `grep_code`) — aber kein enzyklopädisches Weltwissen auf Frontier-Niveau. Fortschritt wird objektiv über den neuen Held-out-Benchmark (`tlv eval bench`) gegen `sft-2447f598-1fe` gemessen.
+
+---
+
+## Vorgeschlagene Code-Änderungen (Reihenfolge nach Abhängigkeit)
+
+### 0. Abhängigkeiten & Modul-Einstiegspunkt
+
+#### [MODIFY] `pyproject.toml`
+- `pyarrow>=18.0.0` in `dependencies` aufnehmen (für schnellen Parquet-Direktdownload ohne HF-API-Rate-Limits).
+
+#### [NEW] `tlv_ai/__main__.py`
+- Ermöglicht sauberen Aufruf per `.\.venv\Scripts\python.exe -m tlv_ai ...` ohne `runpy`-Warnung (wichtig, solange `tlv.exe` von einem laufenden `tlv serve` gesperrt ist).
+
+---
+
+### 1. Kritischer Fix: 25-MB-Dateilimit beseitigen & Streaming-Extraktion
+
+#### [MODIFY] `tlv_ai/data/extractors.py`
+- **Problem bisher:** `MAX_FILE_BYTES = 25 * 1024 * 1024` verwirft jede Einzeldatei > 25 MB stillschweigend (`return None`). Bei 500 MB Korpusdateien (`fineweb2_de` ~170 MB, `wikipedia_de` ~200 MB) würden die Daten beim Shard-Bau komplett ignoriert!
+- **Lösung:**
+  - Neue Streaming-Funktion `iter_text_blocks(path: Path, *, target_chars: int = 3000) -> Iterator[str]`, die `.txt` und `.jsonl` zeilenweise ohne Größenlimit liest und saubere ~3.000-Zeichen-Blöcke ausgibt (minimaler RAM-Verbrauch).
+  - `MAX_FILE_BYTES` gilt nur noch beim generischen Verzeichnis-Crawling (`extract_path`) für unbekannte Code-/Log-Dateien, **nicht** für registrierte Pre-Training-Korpusdateien.
+
+---
+
+### 2. Schneller Parquet-Korpus-Downloader + sequenzieller Fallback
+
+#### [MODIFY] `tlv_ai/data/corpora.py`
+- **Hauptweg (Parquet via `pyarrow`):**
+  - Fragt `https://datasets-server.huggingface.co/parquet?dataset=<dataset>&config=<config>&split=<split>` ab (1 einziger API-Call, kein Login nötig).
+  - Lädt nur so viele `.parquet`-Dateien nacheinander herunter, bis `max_samples` erreicht sind, liest sie per `pyarrow.parquet.ParquetFile.iter_batches(batch_size=1024)` und streamt die Texte/Zeilen direkt auf Disk (0× HTTP 429, ~50× schneller!).
+- **Fallback (sequenzielles `/rows`):**
+  - Falls ein Datensatz kein Parquet anbietet: 1 Request zur Zeit (~0,3 s Pause), `Retry-After`-Header beachten (bis 8 Versuche, max. 60 s), fehlgeschlagene Seiten am Ende wiederholen & als `missing_pages` melden, direktes Streaming in `.partial`-Datei + `*.progress.json` für nahtloses Fortsetzen.
+- **`OPEN_CORPUS_CATALOG` Limits anheben:**
+  - `fineweb_de`: `max_samples = 120_000`
+  - `wiki_de`: `max_samples = 25_000`
+  - `wiki_en`: `max_samples = 20_000`
+  - `python_code`: `max_samples = 18_000`
+  - `oasst1_chat`: `max_samples = 85_000` (vollständiger Datensatz, damit alle Eltern-Kind-Dialogbäume auf DE & EN vollständig rekonstruiert werden!)
+  - `default_samples` bleiben moderat für schnelle Web-UI-Klicks.
+- **Alte kleine Duplikat-Dateien sauber handhaben:** Vor erneutem Laden desselben `pack_id` optional alte kleinere Datei ersetzen, damit sich `data/raw/corpora/` nicht unnötig füllt.
+
+#### [MODIFY] `tlv_ai/cli/main.py`
+- `tlv data fetch` zeigt Fortschrittsbalken (Rich), genutzte Methode (`parquet` vs `rows`), Dateigröße und ggf. `missing_pages`.
+
+---
+
+### 3. Paralleler Streaming-Shard-Bau & $O(\log N)$-Lookup
+
+#### [MODIFY] `tlv_ai/data/shards.py`
+- `build_pretrain_shards` akzeptiert Dateipfade oder Text-Iteratoren via `iter_text_blocks`, dedupliziert Blöcke per SHA-256 (95/5-Split ohne Leckage), tokenisiert parallel per `multiprocessing.Pool(workers)` (Standard: `min(8, os.cpu_count())`) und streamt Token-Puffer direkt in `train_XXXX.bin` / `val_XXXX.bin` (`uint16`), ohne alle Token-Listen im RAM zu halten.
+- `MemmapPretrainDataset.__getitem__`: lineare Schleife durch `bisect.bisect_right(self.cumulative_blocks, idx) - 1` ersetzen ($O(\log N)$ bei 60+ Shards).
+
+#### [MODIFY] `tlv_ai/cli/main.py` → `data build-shards`
+- Option `--workers` (Standard `8`) hinzufügen und Dateipfade direkt per Streaming an `build_pretrain_shards` übergeben (kein komplettes Einlesen aller 500 MB in den RAM!).
+
+---
+
+### 4. Einheitlicher kompakter Agent-Prompt & echter Workspace-Tool-SFT-Generator
+
+#### [NEW] `tlv_ai/agent/prompts.py`
+- Eine einzige gemeinsame Quelle für Engine **und** SFT-Generator:
+  ```python
+  def compact_tool_instructions() -> str: ...  # Ziel: < 250 Tokens statt 473!
+
+  def build_system_prompt(mode: str, base_prompt: str = DEFAULT_SYSTEM_PROMPT) -> str:
+      if mode == "agent":
+          return f"{base_prompt}\n\n{compact_tool_instructions()}"
+      return base_prompt
+  ```
+
+#### [MODIFY] `tlv_ai/agent/engine.py`
+- `run_turn()` nutzt `build_system_prompt(active_mode, cfg.system_prompt)` statt `_agent_tool_instructions()`.
+
+#### [MODIFY] `tlv_ai/data/corpora.py` → `_generate_agent_tool_sft`
+- Nutzt exakt `build_system_prompt("agent")`.
+- Generiert **400–600 vielfältige Beispiele direkt aus dem echten Workspace (`tlv_ai/`, `tests/`, `web/src/`)**:
+  - Echte `list_dir`-, `read_file`- und `grep_code`-Ausgaben aus realen Dateien.
+  - Verschiedene deutsche & englische Nutzerformulierungen.
+  - Mehrstufige Abläufe (`list_dir` → `read_file` → Antwort; `grep_code` → `read_file` → Erklärung).
+  - Beispiele für `write_file` / `edit_file` / `run_command` inkl. abgelehnter Freigaben.
+  - **Negative Beispiele (Agent-Modus OHNE Tool-Call):** Wissens-/Code-Fragen, bei denen das Modell direkt antworten soll, ohne ein Werkzeug aufzurufen.
+
+---
+
+### 5. Kritische Fixes in Pre-Training & SFT (Resume-LR, `best/`-Checkpoint, Live-Samples, Val-Split)
+
+#### [MODIFY] `tlv_ai/training/pretrain.py`
+- **Resume-LR-Schedule-Fix:** Bei `resume_from` läuft `cosine_lr` relativ zu den neuen Steps (`local_step = step - start_step - 1`, `total_steps = cfg.steps`) mit sauberem Re-Warmup (`warmup_steps`), statt schlagartig ohne Warmup zu starten.
+- **Neues Feld `reset_optimizer: bool = False`** (CLI-Flag `--reset-optimizer`): Beim Weitertrainieren auf einem **neuen, viel größeren Korpus** (`corpus_v3`) werden die alten AdamW-Momente sauber zurückgesetzt, während die Modellgewichte und `start_step` erhalten bleiben.
+- **`best/`-Checkpoint automatisch sichern:** Sobald ein neuer tiefster `val_loss` erreicht wird, wird zusätzlich `ckpt_dir / "best"` gespeichert (und in der DB als `best_val_loss` vermerkt), sodass leichtes Overfitting am Laufende niemals das beste Modell überschreibt!
+- **Periodische Sample-Generierung (schließt den letzten offenen Kernpunkt aus `IMPLEMENTATION_PLAN.md`):** Alle `eval_interval` Steps generiert das Modell eine kurze 48-Token-Probe (z. B. `"Künstliche Intelligenz "`) und loggt sie im CLI-Output & Metrik-Event.
+
+#### [MODIFY] `tlv_ai/training/sft.py` & [MODIFY] `tlv_ai/tokenizer/special_tokens.py`
+- **SFT-Validierungssplit (`val_ratio: float = 0.05`):** Misst periodisch `val_loss` auf zurückgehaltenen Konversationen, loggt ihn in `training_metrics` (erscheint live im Training Studio!), speichert `best/` bei bestem `val_loss` und unterstützt `early_stop_patience: int = 3`.
+- **Saubere Truncation:** Überlange SFT-Beispiele (> `max_seq_len`), bei denen die Assistant-Antwort samt `<|end|>` abgeschnitten würde, werden sauber auf vollständige Turns gekürzt oder im Mix herausgefiltert, damit das Modell immer sauberes Beenden lernt.
+
+#### [NEW] `tlv_ai/data/sft_mix.py` + CLI `tlv data build-sft-mix`
+- Baut reproduzierbar einen ausgewogenen SFT-Mix (max. **2× Wiederholung** pro Quelle, Längenfilter `<= 1024` Tokens):
+  - ~40 % echte DE/EN-Dialoge (`oasst1_chat`),
+  - ~30 % echte Workspace-Agent-Tool-Calling-Beispiele (`agent_tools_de` + `starter_sft`),
+  - ~30 % Python-Code-Aufgaben (`python_code`).
+
+---
+
+### 6. Held-out-Benchmark & DPO-Schutz
+
+#### [NEW] `tlv_ai/training/bench.py` + CLI `tlv eval bench <checkpoint>`
+- Fester Satz aus ~30 **Held-out-Fragen** (nicht im Trainingskorpus):
+  - 10 Allgemeinwissen/Sprache DE & EN (z. B. Hauptstadt Frankreich, einfache Logik, Zusammenfassung)
+  - 10 Python-Coding-Aufgaben (Syntax-Check per `compile()` + Funktionsprüfung)
+  - 10 Agent-Aufgaben (prüft gültigen `<|tool_call|>`, korrektes Tool + Argumente, sowie 3 Fragen, bei denen *kein* Tool aufgerufen werden darf)
+- Gibt übersichtliche Rich-Tabelle + Gesamtscore aus und speichert JSON unter `exports/bench/<checkpoint>_<timestamp>.json` zum direkten Vorher/Nachher-Vergleich.
+
+#### [MODIFY] `tlv_ai/training/dpo.py`
+- Standardmäßig Abbruch mit klarem Hinweis bei **< 50 Präferenzpaaren** (umgehbar mit `--force`).
+- Frühstopp, wenn der mittlere DPO-Loss unter `0.02` fällt (verhindert Überanpassung).
+
+#### [MODIFY] `README.md`
+- Kurzer Hinweis zu `tlv.exe`-Sperre bei laufendem `tlv serve` und der sauberen Alternative `.\.venv\Scripts\python.exe -m tlv_ai ...`.
+
+---
+
+## Kompletter Ablauf für morgen (Copy & Paste)
 
 ```powershell
-# 0) Server stoppen (Strg + C im tlv-serve-Fenster)
+# 0) Laufenden Server vorher stoppen (Strg + C), dann pyarrow synchronisieren
+uv sync --extra dev
 $py = ".\.venv\Scripts\python.exe"
 
-# 1) Daten (Beispiel 500 MB)
+# 1) ~500 MB Trainingsdaten per Parquet (schnell, 0x 429) laden
 & $py -m tlv_ai data fetch fineweb_de --samples 60000
 & $py -m tlv_ai data fetch wiki_de --samples 12000
 & $py -m tlv_ai data fetch wiki_en --samples 6000
+& $py -m tlv_ai data fetch python_code --samples 12000
 & $py -m tlv_ai data fetch oasst1_chat --samples 85000
 & $py -m tlv_ai data fetch agent_tools_de --samples 600
 
-# 2) Shards mit dem BESTEHENDEN Tokenizer
+# 2) Shards parallel bauen — mit dem BESTEHENDEN 8k-Tokenizer!
 & $py -m tlv_ai data build-shards --name corpus_v3 --tokenizer data/tokenizers/tlv_v2_8k.json --workers 8
 
-# 3) Pre-Training fortsetzen (ca. 1 Epoche: Steps ≈ Train-Tokens / 16.384)
+# 3) Baseline-Benchmark auf v2 messen (Vorher-Wert)
+& $py -m tlv_ai eval bench sft-2447f598-1fe
+
+# 4) Pre-Training fortsetzen (1 Epoche: Steps ≈ Train-Tokens / 16.384, mit neuem Optimizer & Re-Warmup)
 & $py -m tlv_ai train pretrain --preset small --name tlv-small-v3-pretrain `
     --shards corpus_v3 --tokenizer data/tokenizers/tlv_v2_8k.json `
-    --resume checkpoints/tlv-small-v2-pretrain_pt-e4bce715-f3e `
+    --resume checkpoints/tlv-small-v2-pretrain_pt-e4bce715-f3e --reset-optimizer `
     --steps 8000 --seq-len 512 --batch-size 4 --grad-accum 8 --lr 0.0003 --grad-ckpt
 
-# 4) SFT-Mix + SFT
-& $py -m tlv_ai data build-sft-mix --name sft_v3
+# 5) Ausgewogenen SFT-Mix bauen & Full SFT mit seq_len=1024 + Validierung starten
+& $py -m tlv_ai data build-sft-mix --name sft_v3 --max-seq-len 1024
 & $py -m tlv_ai train sft --name tlv-small-v3-sft --data data/raw/corpora/sft_v3.jsonl `
     --steps 1500 --seq-len 1024 --batch-size 2 --grad-accum 8 --lr 0.0001 --grad-ckpt
 
-# 5) Vergleich
-& $py -m tlv_ai eval bench sft-2447f598-1fe
+# 6) Nachher-Benchmark direkt vergleichen
 & $py -m tlv_ai eval bench <neue-sft-id>
 ```
 
 > [!TIP]
-> Die genaue Zahl `--steps` richtet sich nach den Train-Tokens, die der Shard-Bau ausgibt: **Steps ≈ Train-Tokens ÷ 16.384** für eine Epoche.
+> Die genaue Step-Zahl in Schritt 4 nach Schritt 2 anpassen: **`--steps ≈ Train-Tokens ÷ 16.384`** (für ~1 volle Epoche ohne Auswendiglernen).
 
 ---
 
-## Verification Plan
+## Verifikationsplan
 
-### Automated Tests
+### Automatisierte Tests
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
 ```
-Neue bzw. erweiterte Tests:
-- `test_corpora.py`: Downloader mit gemocktem HTTP (429 mit `Retry-After`, danach Erfolg), keine stillen Lücken, Fortsetzen ab Offset.
-- `test_data_and_training.py`: paralleler Shard-Bau liefert **identische** Shards wie der serielle Bau; SFT mit `val_ratio` speichert Val-Loss.
-- `test_agent.py`: Engine und SFT-Generator erzeugen **denselben** System-Prompt; kompakte Werkzeugliste unter 250 Tokens.
-- `test_bench.py`: Benchmark läuft mit einem kleinen Test-Modell und schreibt JSON.
+Neue/erweiterte Tests:
+- `test_corpora.py`: Parquet-Lesepfad + sequenzieller `/rows`-Fallback mit gemocktem `429` + `Retry-After` + `.partial`-Resume.
+- `test_data_and_training.py`:
+  - `iter_text_blocks` verarbeitet Dateien > 25 MB ohne Abbruch,
+  - paralleler Shard-Bau (`workers=4`) liefert identische Token-Zahlen & 0 Duplikat-Leckage,
+  - `pretrain` mit `--resume --reset-optimizer` startet mit sauberem Re-Warmup und speichert `best/`,
+  - `sft` mit `val_ratio` loggt `val_loss` und speichert `best/`.
+- `test_agent.py`: `AgentEngine` und `_generate_agent_tool_sft` nutzen identischen System-Prompt; `compact_tool_instructions()` < 250 Tokens mit `tlv_v2_8k`.
+- `test_bench.py`: Held-out-Benchmark läuft auf Tiny-Modell durch und schreibt JSON-Bericht.
+- `test_dpo_guard`: DPO blockiert < 50 Paare ohne `--force`.
 
-### Erfolgskriterien
-- Downloads: keine fehlenden Seiten, Wikipedia DE und OpenAssistant in voller Wunschgröße.
-- Pre-Training: Val-Loss **unter 3,13** (bisheriger Bestwert) und **ohne** Anstieg gegen Ende.
-- Benchmark: deutlich mehr Treffer bei den Held-out-Fragen als `sft-2447f598-1fe`. Der Agent erzeugt bei Datei-Fragen einen gültigen Tool-Call (`list_dir`/`read_file`).
-
-### Manual Verification
-- `uv run tlv serve` → Chat-Modus: Hauptstadt-Frage, eigene Wissensfrage, Python-Aufgabe.
-- Agent-Modus: „Welche Ordner gibt es in tlv_ai?“ → es sollte eine `list_dir`-Karte mit echtem Ergebnis erscheinen.
-- Task-Manager → GPU 1 → Graph auf **„Cuda“** umstellen, um die Last während des Trainings zu sehen.
+### Erfolgskriterien für morgen
+- **Daten:** Alle 5 Korpora vollständig (0 fehlende Seiten, ~500 MB, > 100 Mio. Train-Tokens in `corpus_v3`).
+- **Pre-Training:** `best/` Val-Loss deutlich **unter 3,13** ohne Overfitting-Verlust.
+- **Benchmark:** Klar höherer Gesamtscore als `sft-2447f598-1fe`; gültige `<|tool_call|>`-Aufrufe bei Datei-Fragen im Agent-Modus.
+- **Manuelle Prüfung in der Web-UI (`uv run tlv serve`):** Chat-Fragen (DE/EN/Code) + Agent-Frage *„Welche Ordner gibt es in tlv_ai?“* → `list_dir`-Tool-Karte mit echtem Projektergebnis.

@@ -1,36 +1,35 @@
-"""FastAPI-Anwendung: 100 % lokaler API- & WebSocket-Server inkl. statischer Web-UI."""
+"""FastAPI-Anwendung: optionale, 100 % lokale HTTP-/WebSocket-API (Headless-Betrieb).
+
+Die eigentliche Logik liegt in ``tlv_ai.services`` und wird auch von der Desktop-App genutzt.
+"""
 
 from __future__ import annotations
 
 import asyncio
-import json
-import shutil
 import threading
-import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from tlv_ai import __version__
-from tlv_ai.agent.tools import TOOL_DEFINITIONS, ToolRequest
+from tlv_ai import __version__, services
+from tlv_ai.agent.tools import ToolRequest
 from tlv_ai.core.config import SamplingConfig
-from tlv_ai.core.hardware import current_vram_snapshot, inspect_hardware
-from tlv_ai.data.bootstrap import create_bootstrap_datasets
-from tlv_ai.data.cleaning import deduplicate_texts, text_sha256
-from tlv_ai.data.corpora import OPEN_CORPUS_CATALOG, fetch_open_corpus
-from tlv_ai.data.extractors import extract_path
-from tlv_ai.data.shards import build_pretrain_shards
-from tlv_ai.inference.quantize import quantize_model_int8, save_quantized_int8
-from tlv_ai.model.config import MODEL_PRESETS, ModelConfig
-from tlv_ai.model.transformer import TLVTransformer
-from tlv_ai.server.state import AppState, create_app_state
-from tlv_ai.tokenizer.bpe import TLVTokenizer
-from tlv_ai.training.eval import compare_checkpoints
+from tlv_ai.core.hardware import current_vram_snapshot
+from tlv_ai.core.state import AppState, create_app_state
+from tlv_ai.services import ServiceError
+
+T = TypeVar("T")
+
+
+def _call(fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    """Führt eine Service-Funktion aus und übersetzt ServiceError in HTTPException."""
+    try:
+        return fn(*args, **kwargs)
+    except ServiceError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
 
 
 # --- Request Schemas ---
@@ -136,49 +135,15 @@ class DPOPairReq(BaseModel):
     rejected: str
 
 
-def _resolve_tokenizer_path(state: AppState, requested: str | None = None) -> Path:
-    if requested:
-        p = Path(requested)
-        if p.exists():
-            return p
-    cfg = state.config_manager.config
-    if cfg.active_tokenizer_path and Path(cfg.active_tokenizer_path).exists():
-        return Path(cfg.active_tokenizer_path)
-    tok_files = sorted(cfg.tokenizers_path.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True)
-    if tok_files:
-        return tok_files[0]
-    raise HTTPException(status_code=404, detail="Kein trainierter Tokenizer gefunden. Bitte zuerst einen Tokenizer trainieren.")
-
-
-def _gather_texts_for_datasets(state: AppState, dataset_ids: list[str] | None, kind: str | None = None) -> list[str]:
-    all_ds = state.db.list_datasets(kind=kind)
-    selected = [d for d in all_ds if not dataset_ids or d["id"] in dataset_ids]
-    texts: list[str] = []
-    for ds in selected:
-        p = Path(ds["stored_path"])
-        if p.exists():
-            for doc in extract_path(p):
-                texts.append(doc.content)
-    return texts
-
-
 def create_app(root: Path | None = None, state: AppState | None = None) -> FastAPI:
     app_state = state or create_app_state(root=root)
 
-    app = FastAPI(
-        title="AI_LM_TLV — 100 % Lokale From-Scratch-KI",
-        version=__version__,
-    )
+    app = FastAPI(title="AI_LM_TLV — 100 % Lokale From-Scratch-KI", version=__version__)
     app.state.tlv = app_state
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://127.0.0.1:8000",
-            "http://localhost:8000",
-            "http://127.0.0.1:5173",
-            "http://localhost:5173",
-        ],
+        allow_origins=["http://127.0.0.1:8000", "http://localhost:8000"],
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -191,17 +156,7 @@ def create_app(root: Path | None = None, state: AppState | None = None) -> FastA
 
     @app.get("/api/hardware")
     def hardware() -> dict[str, Any]:
-        rep = inspect_hardware()
-        presets_info = {}
-        for name in MODEL_PRESETS:
-            mc = ModelConfig.from_preset(name)
-            presets_info[name] = {**mc.to_dict(), "estimated_params": mc.estimate_params()}
-        return {
-            "hardware": rep.model_dump(),
-            "vram_live": current_vram_snapshot(),
-            "presets": presets_info,
-            "tools": TOOL_DEFINITIONS,
-        }
+        return services.hardware_report()
 
     @app.get("/api/settings")
     def get_settings() -> dict[str, Any]:
@@ -209,8 +164,7 @@ def create_app(root: Path | None = None, state: AppState | None = None) -> FastA
 
     @app.patch("/api/settings")
     def patch_settings(patch: dict[str, Any]) -> dict[str, Any]:
-        updated = app_state.config_manager.update(patch)
-        return updated.model_dump()
+        return app_state.config_manager.update(patch).model_dump()
 
     # === Datasets ===
     @app.get("/api/datasets")
@@ -219,25 +173,15 @@ def create_app(root: Path | None = None, state: AppState | None = None) -> FastA
 
     @app.get("/api/datasets/catalog")
     def datasets_catalog() -> list[dict[str, Any]]:
-        return OPEN_CORPUS_CATALOG
+        return services.corpus_catalog()
 
     @app.post("/api/datasets/fetch-corpus")
     def api_fetch_corpus(req: FetchCorpusReq) -> dict[str, Any]:
-        cfg = app_state.config_manager.config
-        try:
-            return fetch_open_corpus(
-                req.pack_id,
-                raw_dir=cfg.raw_data_path,
-                db=app_state.db,
-                max_samples=req.max_samples,
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _call(services.fetch_corpus, app_state, req.pack_id, req.max_samples)
 
     @app.post("/api/datasets/bootstrap")
     def bootstrap_datasets() -> dict[str, Any]:
-        cfg = app_state.config_manager.config
-        return create_bootstrap_datasets(cfg.raw_data_path, db=app_state.db)
+        return services.bootstrap_datasets(app_state)
 
     @app.post("/api/datasets/upload")
     async def upload_dataset(
@@ -248,176 +192,69 @@ def create_app(root: Path | None = None, state: AppState | None = None) -> FastA
         also_index_rag: bool = Form(False),
         rag_collection: str = Form("default"),
     ) -> dict[str, Any]:
-        cfg = app_state.config_manager.config
-        safe_name = Path(file.filename or "upload.txt").name
-        dest_dir = cfg.raw_data_path / "uploads"
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest = dest_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
-        content_bytes = await file.read()
-        dest.write_bytes(content_bytes)
-
-        docs = extract_path(dest)
-        char_count = sum(len(d.content) for d in docs)
-        sha = text_sha256("\n".join(d.content for d in docs)) if docs else text_sha256(str(len(content_bytes)))
-        tag_list = [t.strip() for t in tags.split(",") if t.strip()]
-        ds = app_state.db.add_dataset(
-            name=name.strip() or safe_name,
+        return services.import_bytes(
+            app_state,
+            file.filename or "upload.txt",
+            await file.read(),
             kind=kind,
-            source_path=safe_name,
-            stored_path=str(dest),
-            file_count=max(1, len(docs)),
-            byte_size=len(content_bytes),
-            char_count=char_count,
-            sha256=sha,
-            tags=tag_list,
+            name=name,
+            tags=[t.strip() for t in tags.split(",") if t.strip()],
+            also_index_rag=also_index_rag,
+            rag_collection=rag_collection,
         )
-        if also_index_rag:
-            ds["rag_result"] = app_state.rag.index_path(rag_collection, dest)
-        return ds
 
     @app.post("/api/datasets/import-path")
     def import_dataset_path(req: ImportPathReq) -> dict[str, Any]:
-        src = Path(req.path).resolve()
-        if not src.exists():
-            raise HTTPException(status_code=404, detail=f"Pfad nicht gefunden: {src}")
-        docs = extract_path(src)
-        if not docs:
-            raise HTTPException(status_code=400, detail="Keine unterstützten Text-/Code-/PDF-Dateien gefunden.")
-
-        cfg = app_state.config_manager.config
-        if src.is_file():
-            dest_dir = cfg.raw_data_path / "imports"
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            dest = dest_dir / f"{uuid.uuid4().hex[:8]}_{src.name}"
-            shutil.copy2(src, dest)
-            stored = str(dest)
-            byte_size = dest.stat().st_size
-        else:
-            # Verzeichnis-Korpus sauber als bereinigte Datei zusammenführen
-            dest_dir = cfg.raw_data_path / "imports"
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            dest = dest_dir / f"{uuid.uuid4().hex[:8]}_{src.name}.txt"
-            merged = "\n\n".join(d.content for d in docs)
-            dest.write_text(merged, encoding="utf-8")
-            stored = str(dest)
-            byte_size = dest.stat().st_size
-
-        char_count = sum(len(d.content) for d in docs)
-        sha = text_sha256("\n".join(d.content[:500] for d in docs))
-        ds = app_state.db.add_dataset(
-            name=req.name or src.name,
+        return _call(
+            services.import_path,
+            app_state,
+            req.path,
             kind=req.kind,
-            source_path=str(src),
-            stored_path=stored,
-            file_count=len(docs),
-            byte_size=byte_size,
-            char_count=char_count,
-            sha256=sha,
+            name=req.name,
             tags=req.tags,
+            also_index_rag=req.also_index_rag,
+            rag_collection=req.rag_collection,
         )
-        if req.also_index_rag:
-            ds["rag_result"] = app_state.rag.index_path(req.rag_collection, src)
-        return ds
 
     @app.delete("/api/datasets/{ds_id}")
     def delete_dataset(ds_id: str) -> dict[str, bool]:
-        ok = app_state.db.delete_dataset(ds_id)
-        if not ok:
-            raise HTTPException(status_code=404, detail="Dataset nicht gefunden.")
+        _call(services.delete_dataset, app_state, ds_id)
         return {"deleted": True}
 
     @app.get("/api/shards")
     def list_shards() -> list[dict[str, Any]]:
-        cfg = app_state.config_manager.config
-        out: list[dict[str, Any]] = []
-        for manifest_path in sorted(cfg.shards_path.glob("*/manifest.json")):
-            try:
-                data = json.loads(manifest_path.read_text(encoding="utf-8"))
-                data["name"] = manifest_path.parent.name
-                data["path"] = str(manifest_path.parent)
-                out.append(data)
-            except Exception:
-                continue
-        return out
+        return services.list_shards(app_state)
 
     @app.post("/api/datasets/build-shards")
     def api_build_shards(req: BuildShardsReq) -> dict[str, Any]:
-        tok_path = _resolve_tokenizer_path(app_state, req.tokenizer_path)
-        tokenizer = TLVTokenizer.load(tok_path)
-        raw_texts = _gather_texts_for_datasets(app_state, req.dataset_ids, kind="pretrain")
-        if not raw_texts:
-            raw_texts = _gather_texts_for_datasets(app_state, req.dataset_ids, kind=None)
-        cleaned, clean_stats = deduplicate_texts(raw_texts, min_chars=15)
-        if not cleaned:
-            raise HTTPException(status_code=400, detail="Keine bereinigten Texte für Shard-Erstellung vorhanden.")
-
-        out_dir = app_state.config_manager.config.shards_path / req.shard_name
-        manifest = build_pretrain_shards(cleaned, tokenizer, out_dir, val_ratio=req.val_ratio)
-        manifest["path"] = str(out_dir)
-        manifest["cleaning"] = clean_stats
-        return manifest
+        return _call(
+            services.build_shards,
+            app_state,
+            dataset_ids=req.dataset_ids,
+            tokenizer_path=req.tokenizer_path,
+            shard_name=req.shard_name,
+            val_ratio=req.val_ratio,
+        )
 
     # === Tokenizer ===
     @app.get("/api/tokenizer/list")
     def list_tokenizers() -> list[dict[str, Any]]:
-        cfg = app_state.config_manager.config
-        items: list[dict[str, Any]] = []
-        for p in sorted(cfg.tokenizers_path.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
-            try:
-                meta = json.loads(p.read_text(encoding="utf-8"))
-                items.append(
-                    {
-                        "name": p.stem,
-                        "path": str(p),
-                        "vocab_size": meta.get("vocab_size", 0),
-                        "merges": len(meta.get("merges", [])),
-                        "active": str(p) == cfg.active_tokenizer_path,
-                    }
-                )
-            except Exception:
-                continue
-        return items
+        return services.list_tokenizers(app_state)
 
     @app.post("/api/tokenizer/train")
     def train_tokenizer(req: TrainTokenizerReq) -> dict[str, Any]:
-        texts = _gather_texts_for_datasets(app_state, req.dataset_ids, kind=None)
-        if not texts:
-            raise HTTPException(
-                status_code=400,
-                detail="Keine Datensätze zum Tokenizer-Training gefunden. Erstelle erst den Starter-Korpus oder importiere Daten.",
-            )
-        cleaned, _ = deduplicate_texts(texts, min_chars=10)
-        tok = TLVTokenizer()
-        stats = tok.train(cleaned, vocab_size=req.vocab_size, min_frequency=req.min_frequency)
-        safe_stem = "".join(c for c in req.name if c.isalnum() or c in "-_") or "tlv_bpe"
-        out_path = app_state.config_manager.config.tokenizers_path / f"{safe_stem}.json"
-        tok.save(out_path)
-        app_state.config_manager.update({"active_tokenizer_path": str(out_path)})
-        return {"path": str(out_path), "name": safe_stem, **stats}
+        return _call(
+            services.train_tokenizer,
+            app_state,
+            name=req.name,
+            vocab_size=req.vocab_size,
+            min_frequency=req.min_frequency,
+            dataset_ids=req.dataset_ids,
+        )
 
     @app.post("/api/tokenizer/inspect")
     def inspect_tokenizer(req: InspectTokenizerReq) -> dict[str, Any]:
-        tok_path = _resolve_tokenizer_path(app_state, req.tokenizer_path)
-        tok = TLVTokenizer.load(tok_path)
-        pieces = tok.inspect(req.text)
-        chars = len(req.text)
-        n_toks = len(pieces)
-        return {
-            "tokenizer_path": str(tok_path),
-            "vocab_size": tok.vocab_size,
-            "char_count": chars,
-            "token_count": n_toks,
-            "chars_per_token": round(chars / max(1, n_toks), 2),
-            "tokens": [
-                {
-                    "id": p.token_id,
-                    "text": p.text,
-                    "bytes_hex": p.bytes_hex,
-                    "is_special": p.is_special,
-                }
-                for p in pieces
-            ],
-        }
+        return _call(services.inspect_tokenizer, app_state, req.text, req.tokenizer_path)
 
     # === Training ===
     @app.get("/api/training/status")
@@ -446,8 +283,7 @@ def create_app(root: Path | None = None, state: AppState | None = None) -> FastA
 
     @app.post("/api/training/stop")
     def stop_training() -> dict[str, Any]:
-        stopped = app_state.trainer.stop()
-        return {"stop_requested": stopped}
+        return {"stop_requested": app_state.trainer.stop()}
 
     @app.websocket("/ws/training")
     async def ws_training(ws: WebSocket) -> None:
@@ -491,54 +327,20 @@ def create_app(root: Path | None = None, state: AppState | None = None) -> FastA
 
     @app.delete("/api/models/{ckpt_id}")
     def delete_model(ckpt_id: str) -> dict[str, bool]:
-        if app_state.runtime.checkpoint_id == ckpt_id:
-            app_state.runtime.unload()
-        ok = app_state.db.delete_checkpoint(ckpt_id)
-        if not ok:
-            raise HTTPException(status_code=404, detail="Checkpoint nicht gefunden.")
+        _call(services.delete_model, app_state, ckpt_id)
         return {"deleted": True}
 
     @app.post("/api/models/{ckpt_id}/export-int8")
     def export_model_int8(ckpt_id: str) -> dict[str, Any]:
-        ckpt = app_state.db.get_checkpoint(ckpt_id)
-        if not ckpt:
-            raise HTTPException(status_code=404, detail="Checkpoint nicht gefunden.")
-        model = TLVTransformer.load_pretrained(ckpt["path"], device="cpu")
-        quantize_model_int8(model)
-        export_id = f"int8-{uuid.uuid4().hex[:8]}"
-        out_dir = app_state.config_manager.config.exports_path / f"{ckpt['name']}_{export_id}"
-        save_quantized_int8(
-            model,
-            out_dir,
-            tokenizer_path=ckpt["tokenizer_path"],
-            metadata={"parent_id": ckpt_id, "quantization": "int8_per_channel"},
-        )
-        rec = app_state.db.register_checkpoint(
-            checkpoint_id=export_id,
-            name=f"{ckpt['name']} (INT8)",
-            stage="quantized",
-            preset=ckpt["preset"],
-            path=str(out_dir),
-            tokenizer_path=str(out_dir / "tokenizer.json"),
-            parent_id=ckpt_id,
-            param_count=ckpt["param_count"],
-            step=ckpt["step"],
-            train_loss=ckpt["train_loss"],
-            val_loss=ckpt["val_loss"],
-            metadata={"quantization": "int8_per_channel"},
-        )
-        return {"checkpoint": rec}
+        return _call(services.export_int8, app_state, ckpt_id)
 
     @app.post("/api/models/compare")
     def api_compare_models(req: CompareModelsReq) -> dict[str, Any]:
-        ckpt_a = app_state.db.get_checkpoint(req.checkpoint_a)
-        ckpt_b = app_state.db.get_checkpoint(req.checkpoint_b)
-        if not ckpt_a or not ckpt_b:
-            raise HTTPException(status_code=404, detail="Mindestens ein Checkpoint wurde nicht gefunden.")
-        app_state.runtime.unload()
-        return compare_checkpoints(
-            ckpt_a["path"],
-            ckpt_b["path"],
+        return _call(
+            services.compare_models,
+            app_state,
+            req.checkpoint_a,
+            req.checkpoint_b,
             req.prompts,
             val_shard_dir=req.val_shard_dir,
             sampling=req.sampling,
@@ -559,32 +361,15 @@ def create_app(root: Path | None = None, state: AppState | None = None) -> FastA
 
     @app.post("/api/rag/index-path")
     def rag_index_path(req: RAGIndexPathReq) -> dict[str, Any]:
-        try:
-            return app_state.rag.index_path(req.collection, req.path)
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return _call(services.rag_index_path, app_state, req.collection, req.path)
 
     @app.post("/api/rag/index-text")
     def rag_index_text(req: RAGIndexTextReq) -> dict[str, Any]:
-        return app_state.rag.index_text(
-            req.collection,
-            title=req.title,
-            content=req.content,
-            source_path=f"manual://{uuid.uuid4().hex[:8]}/{req.title}",
-        )
+        return services.rag_index_text(app_state, req.collection, req.title, req.content)
 
     @app.post("/api/rag/upload")
-    async def rag_upload_file(
-        file: UploadFile = File(...),
-        collection: str = Form("default"),
-    ) -> dict[str, Any]:
-        cfg = app_state.config_manager.config
-        safe_name = Path(file.filename or "doc.txt").name
-        dest_dir = cfg.raw_data_path / "rag_uploads"
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest = dest_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
-        dest.write_bytes(await file.read())
-        return app_state.rag.index_path(collection, dest)
+    async def rag_upload_file(file: UploadFile = File(...), collection: str = Form("default")) -> dict[str, Any]:
+        return services.rag_index_bytes(app_state, collection, file.filename or "doc.txt", await file.read())
 
     @app.post("/api/rag/search")
     def rag_search(req: RAGSearchReq) -> dict[str, Any]:
@@ -597,13 +382,9 @@ def create_app(root: Path | None = None, state: AppState | None = None) -> FastA
 
     @app.post("/api/memories")
     def add_memory(req: SaveMemoryReq) -> dict[str, Any]:
-        mem = app_state.db.save_memory(req.key, req.content, req.tags)
-        app_state.rag.index_text(
-            "memories", title=f"Memory: {req.key}", content=f"{req.key}: {req.content}", source_path=f"memory://{mem['id']}"
-        )
-        return mem
+        return services.add_memory(app_state, req.key, req.content, req.tags)
 
-    # === Conversations, Chat & Agent WebSocket ===
+    # === Conversations & Chat ===
     @app.get("/api/conversations")
     def list_conversations() -> list[dict[str, Any]]:
         return app_state.db.list_conversations()
@@ -627,11 +408,9 @@ def create_app(root: Path | None = None, state: AppState | None = None) -> FastA
 
     @app.post("/api/messages/{msg_id}/feedback")
     def message_feedback(msg_id: str, req: FeedbackReq) -> dict[str, Any]:
-        app_state.db.set_message_feedback(msg_id, req.feedback)
-        pair = None
-        if req.prompt and req.chosen and req.rejected:
-            pair = app_state.db.add_dpo_pair(req.prompt, req.chosen, req.rejected, source="ui_feedback")
-        return {"ok": True, "dpo_pair": pair}
+        return services.message_feedback(
+            app_state, msg_id, req.feedback, prompt=req.prompt, chosen=req.chosen, rejected=req.rejected
+        )
 
     @app.get("/api/dpo/pairs")
     def list_dpo_pairs() -> list[dict[str, Any]]:
@@ -783,21 +562,5 @@ def create_app(root: Path | None = None, state: AppState | None = None) -> FastA
                 await writer_task
             except Exception:
                 pass
-
-    # === Gebaute lokale Web-UI (web/dist) direkt ausliefern ===
-    web_dist = Path(app_state.config_manager.config.project_root) / "web" / "dist"
-    if web_dist.exists() and (web_dist / "index.html").exists():
-        assets_dir = web_dist / "assets"
-        if assets_dir.exists():
-            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
-
-        @app.get("/{full_path:path}")
-        def serve_spa(full_path: str) -> Any:
-            if full_path.startswith("api/") or full_path.startswith("ws/"):
-                raise HTTPException(status_code=404, detail="Endpoint nicht gefunden.")
-            candidate = web_dist / full_path
-            if full_path and candidate.is_file():
-                return FileResponse(str(candidate))
-            return FileResponse(str(web_dist / "index.html"))
 
     return app

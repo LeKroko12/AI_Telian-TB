@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import math
+import json
 import threading
 import time
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -13,8 +12,9 @@ import torch
 from pydantic import BaseModel, Field
 from torch.utils.data import DataLoader
 
-from tlv_ai.core.config import AppConfig
+from tlv_ai.core.config import AppConfig, SamplingConfig
 from tlv_ai.data.shards import MemmapPretrainDataset
+from tlv_ai.inference.generator import TextGenerator
 from tlv_ai.model.config import ModelConfig
 from tlv_ai.model.transformer import TLVTransformer
 from tlv_ai.storage.db import Database
@@ -36,6 +36,7 @@ class PretrainConfig(BaseModel):
     shard_dir: str
     tokenizer_path: str
     resume_from: str | None = None
+    reset_optimizer: bool = False
     steps: int = Field(default=200, ge=1, le=1_000_000)
     seq_len: int = Field(default=256, ge=32, le=4096)
     micro_batch_size: int = Field(default=4, ge=1, le=128)
@@ -47,6 +48,8 @@ class PretrainConfig(BaseModel):
     grad_clip: float = Field(default=1.0, gt=0.0)
     eval_interval: int = Field(default=50, ge=1)
     save_interval: int = Field(default=100, ge=1)
+    sample_prompt: str = "Künstliche Intelligenz "
+    sample_max_tokens: int = Field(default=48, ge=0, le=256)
     gradient_checkpointing: bool = False
     use_bf16: bool = True
     chunked_ce: bool = True
@@ -75,14 +78,31 @@ def run_pretrain(
 
     start_step = 0
     parent_id: str | None = None
+    saved_state: dict[str, Any] | None = None
 
     if cfg.resume_from:
         resume_dir = Path(cfg.resume_from)
         model = TLVTransformer.load_pretrained(resume_dir, device=device)
         state_file = resume_dir / "training_state.pt"
         saved_state = torch.load(state_file, map_location="cpu", weights_only=True) if state_file.exists() else None
-        if saved_state:
-            start_step = int(saved_state.get("step", 0))
+        meta_file = resume_dir / "metadata.json"
+        if saved_state and "step" in saved_state:
+            start_step = int(saved_state["step"])
+        elif meta_file.exists():
+            try:
+                start_step = int(json.loads(meta_file.read_text(encoding="utf-8")).get("step", 0))
+            except Exception:
+                start_step = 0
+
+        if meta_file.exists():
+            try:
+                meta_obj = json.loads(meta_file.read_text(encoding="utf-8"))
+                if meta_obj.get("run_id"):
+                    parent_id = f"pt-{meta_obj['run_id']}"
+            except Exception:
+                pass
+        if parent_id is None:
+            parent_id = resume_dir.name
     else:
         overrides = dict(cfg.custom_model_overrides)
         overrides["vocab_size"] = tokenizer.vocab_size
@@ -93,11 +113,10 @@ def run_pretrain(
         else:
             model_cfg = ModelConfig.from_preset(cfg.preset, **overrides)
         model = TLVTransformer(model_cfg).to(device)
-        saved_state = None
 
     model.set_gradient_checkpointing(cfg.gradient_checkpointing)
     optimizer = create_adamw(model, lr=cfg.lr, weight_decay=cfg.weight_decay)
-    if saved_state and "optimizer" in saved_state:
+    if saved_state and "optimizer" in saved_state and not cfg.reset_optimizer:
         try:
             optimizer.load_state_dict(saved_state["optimizer"])
         except Exception:
@@ -130,6 +149,8 @@ def run_pretrain(
 
     last_train_loss: float | None = None
     last_val_loss: float | None = None
+    best_val_loss: float | None = None
+    best_step: int | None = None
     current_step = start_step
     stopped = False
 
@@ -142,9 +163,11 @@ def run_pretrain(
                 break
 
             t_step = time.perf_counter()
+            # Relativer LR-Zeitplan ab Resume-Startpunkt (mit sauberem Re-Warmup)
+            local_step = step - start_step - 1
             lr_now = cosine_lr(
-                step - 1,
-                total_steps=total_target_steps,
+                local_step,
+                total_steps=cfg.steps,
                 warmup_steps=cfg.warmup_steps,
                 max_lr=cfg.lr,
                 min_lr=cfg.min_lr,
@@ -179,12 +202,49 @@ def run_pretrain(
             vram = current_vram_gb(device)
 
             val_loss_step: float | None = None
-            if step % cfg.eval_interval == 0 or step == total_target_steps:
+            sample_text: str | None = None
+            is_eval_step = (step % cfg.eval_interval == 0) or (step == total_target_steps)
+            if is_eval_step:
                 val_metrics = evaluate_perplexity(
-                    model, val_ds, device=device, batch_size=cfg.micro_batch_size, max_batches=8, use_bf16=cfg.use_bf16
+                    model, val_ds, device=device, batch_size=cfg.micro_batch_size, max_batches=16, use_bf16=cfg.use_bf16
                 )
                 val_loss_step = val_metrics["val_loss"]
                 last_val_loss = val_loss_step
+
+                if best_val_loss is None or val_loss_step < best_val_loss:
+                    best_val_loss = val_loss_step
+                    best_step = step
+                    model.save_pretrained(
+                        ckpt_dir / "best",
+                        tokenizer=tokenizer,
+                        metadata={
+                            "stage": "pretrain",
+                            "step": step,
+                            "run_id": rid,
+                            "parent_id": parent_id,
+                            "train_loss": accum_loss,
+                            "val_loss": val_loss_step,
+                            "best": True,
+                        },
+                    )
+
+                if cfg.sample_max_tokens > 0:
+                    try:
+                        gen = TextGenerator(model, tokenizer, device=device)
+                        sample_text = gen.generate(
+                            cfg.sample_prompt,
+                            sampling=SamplingConfig(
+                                temperature=0.7,
+                                top_k=40,
+                                top_p=0.9,
+                                max_new_tokens=cfg.sample_max_tokens,
+                                seed=cfg.seed + step,
+                            ),
+                            stop_token_ids={tokenizer.eos_id},
+                            skip_special_tokens=True,
+                        ).strip()
+                    except Exception:
+                        sample_text = None
                 model.train()
 
             ppl = safe_perplexity(val_loss_step if val_loss_step is not None else accum_loss)
@@ -214,21 +274,32 @@ def run_pretrain(
                         "total_steps": total_target_steps,
                         "train_loss": round(accum_loss, 5),
                         "val_loss": round(val_loss_step, 5) if val_loss_step is not None else None,
+                        "best_val_loss": round(best_val_loss, 5) if best_val_loss is not None else None,
                         "perplexity": round(ppl, 3),
                         "lr": lr_now,
                         "tokens_per_sec": round(tps, 1),
                         "vram_gb": vram,
+                        "sample_text": sample_text,
                     }
                 )
 
             if step % cfg.save_interval == 0 and step < total_target_steps:
+                best_dir = ckpt_dir / "best"
                 model.save_pretrained(
                     ckpt_dir,
                     tokenizer=tokenizer,
-                    metadata={"stage": "pretrain", "step": step, "run_id": rid, "train_loss": accum_loss, "val_loss": last_val_loss},
+                    metadata={
+                        "stage": "pretrain",
+                        "step": step,
+                        "run_id": rid,
+                        "parent_id": parent_id,
+                        "train_loss": accum_loss,
+                        "val_loss": last_val_loss,
+                        "best_val_loss": best_val_loss,
+                        "best_step": best_step,
+                    },
                 )
                 torch.save({"step": step, "optimizer": optimizer.state_dict()}, ckpt_dir / "training_state.pt")
-                # Zwischenstand auch in der DB registrieren, damit der Checkpoint sofort sichtbar/nutzbar bleibt
                 db.register_checkpoint(
                     checkpoint_id=ckpt_id,
                     name=cfg.output_name,
@@ -241,10 +312,18 @@ def run_pretrain(
                     step=step,
                     train_loss=accum_loss,
                     val_loss=last_val_loss,
-                    metadata={"run_id": rid, "seq_len": cfg.seq_len, "in_progress": True},
+                    metadata={
+                        "run_id": rid,
+                        "seq_len": cfg.seq_len,
+                        "in_progress": True,
+                        "best_val_loss": best_val_loss,
+                        "best_step": best_step,
+                        "best_path": str(best_dir) if best_dir.exists() else None,
+                    },
                 )
 
-        # Finales Speichern
+        best_dir = ckpt_dir / "best"
+        best_path_str = str(best_dir) if best_dir.exists() else None
         model.save_pretrained(
             ckpt_dir,
             tokenizer=tokenizer,
@@ -252,8 +331,12 @@ def run_pretrain(
                 "stage": "pretrain",
                 "step": current_step,
                 "run_id": rid,
+                "parent_id": parent_id,
                 "train_loss": last_train_loss,
                 "val_loss": last_val_loss,
+                "best_val_loss": best_val_loss,
+                "best_step": best_step,
+                "best_path": best_path_str,
             },
         )
         torch.save({"step": current_step, "optimizer": optimizer.state_dict()}, ckpt_dir / "training_state.pt")
@@ -270,7 +353,13 @@ def run_pretrain(
             step=current_step,
             train_loss=last_train_loss,
             val_loss=last_val_loss,
-            metadata={"run_id": rid, "seq_len": cfg.seq_len},
+            metadata={
+                "run_id": rid,
+                "seq_len": cfg.seq_len,
+                "best_val_loss": best_val_loss,
+                "best_step": best_step,
+                "best_path": best_path_str,
+            },
         )
         db.update_training_run(
             rid,
@@ -288,6 +377,9 @@ def run_pretrain(
             "step": current_step,
             "train_loss": last_train_loss,
             "val_loss": last_val_loss,
+            "best_val_loss": best_val_loss,
+            "best_step": best_step,
+            "best_path": best_path_str,
         }
     except Exception as exc:
         db.update_training_run(rid, status="failed", error_message=str(exc), finished=True)

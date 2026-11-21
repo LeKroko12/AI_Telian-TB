@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "tlv-ai"
 version = "0.1.0"
-description = "AI_LM_TLV: 100% lokale From-Scratch-KI mit eigenem Transformer, BPE-Tokenizer, Trainings-Suite, Hybrid-RAG, Agent-Runtime, CLI und Web-UI"
+description = "AI_LM_TLV: 100% lokale From-Scratch-KI mit eigenem Transformer, BPE-Tokenizer, Trainings-Suite, Hybrid-RAG, Agent-Runtime, CLI und Desktop-App"
 readme = "IMPLEMENTATION_PLAN.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -23,15 +23,26 @@ dependencies = [
     "rich>=13.9.0",
     "psutil>=6.0.0",
     "httpx>=0.27.0",
+    "pyarrow>=18.0.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3.0",
 ]
+desktop = [
+    "pyside6>=6.8.0",
+    "pyside6-fluent-widgets>=1.7.0",
+]
+build = [
+    "pyinstaller>=6.11.0",
+]
 
 [project.scripts]
 tlv = "tlv_ai.cli.main:app"
+
+[project.gui-scripts]
+tlv-desktop = "tlv_ai.desktop.app:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["tlv_ai"]

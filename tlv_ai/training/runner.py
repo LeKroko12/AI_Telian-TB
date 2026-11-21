@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import uuid
-from typing import Any
+from typing import Any, Callable
 
 from tlv_ai.core.config import AppConfig
 from tlv_ai.storage.db import Database
@@ -27,6 +27,7 @@ class TrainingJobRunner:
         self._active_stage: str | None = None
         self._last_metric: dict[str, Any] | None = None
         self._subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = set()
+        self._listeners: list[Callable[[dict[str, Any]], None]] = []
 
     @property
     def is_running(self) -> bool:
@@ -52,14 +53,30 @@ class TrainingJobRunner:
         with self._lock:
             self._subscribers.discard((loop, q))
 
+    def add_listener(self, fn: Callable[[dict[str, Any]], None]) -> None:
+        """Registriert einen synchronen Callback (z. B. Desktop-App); wird im Trainings-Thread aufgerufen."""
+        with self._lock:
+            self._listeners.append(fn)
+
+    def remove_listener(self, fn: Callable[[dict[str, Any]], None]) -> None:
+        with self._lock:
+            if fn in self._listeners:
+                self._listeners.remove(fn)
+
     def _broadcast(self, event: dict[str, Any]) -> None:
         with self._lock:
             if event.get("type") == "metric":
                 self._last_metric = event.get("data")
             subs = list(self._subscribers)
+            listeners = list(self._listeners)
         for loop, q in subs:
             try:
                 loop.call_soon_threadsafe(q.put_nowait, event)
+            except Exception:
+                pass
+        for fn in listeners:
+            try:
+                fn(event)
             except Exception:
                 pass
 

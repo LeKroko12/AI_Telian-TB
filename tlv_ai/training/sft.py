@@ -1,7 +1,10 @@
-"""Stage 2: Supervised Fine-Tuning (Full SFT oder From-Scratch LoRA) mit Assistant-Loss-Masking."""
+"""Stage 2: Supervised Fine-Tuning (Full SFT oder From-Scratch LoRA) mit Val-Split, best/ & Early-Stopping."""
 
 from __future__ import annotations
 
+import copy
+import random
+import shutil
 import threading
 import time
 from functools import partial
@@ -10,7 +13,7 @@ from typing import Any
 
 import torch
 from pydantic import BaseModel, Field
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 from tlv_ai.core.config import AppConfig
 from tlv_ai.data.extractors import load_sft_records
@@ -47,10 +50,63 @@ class SFTConfig(BaseModel):
     warmup_steps: int = Field(default=10, ge=0)
     weight_decay: float = Field(default=0.01, ge=0.0, le=1.0)
     grad_clip: float = Field(default=1.0, gt=0.0)
+    val_ratio: float = Field(default=0.05, ge=0.0, le=0.5)
+    eval_interval: int | None = Field(default=None, ge=1)
+    early_stop_patience: int = Field(default=3, ge=0, le=50)
+    prefer_best: bool = True
     gradient_checkpointing: bool = False
     use_bf16: bool = True
     device: str = "auto"
     seed: int = 42
+
+
+@torch.no_grad()
+def _evaluate_sft_loss(
+    model: TLVTransformer,
+    val_loader: DataLoader,
+    device: torch.device,
+    amp_ctx_factory: Any,
+    max_batches: int = 16,
+) -> float:
+    was_training = model.training
+    model.eval()
+    total_loss = 0.0
+    n_batches = 0
+    try:
+        for idx, (x, y) in enumerate(val_loader):
+            if idx >= max_batches:
+                break
+            x = x.to(device, non_blocking=True)
+            y = y.to(device, non_blocking=True)
+            with amp_ctx_factory():
+                _, loss = model(x, labels=y, chunked_ce=True)
+            assert loss is not None
+            total_loss += float(loss.item())
+            n_batches += 1
+    finally:
+        if was_training:
+            model.train()
+    return round(total_loss / max(1, n_batches), 5)
+
+
+def _save_sft_snapshot(
+    target_dir: Path,
+    model: TLVTransformer,
+    tokenizer: TLVTokenizer,
+    cfg: SFTConfig,
+    metadata: dict[str, Any],
+    *,
+    mutate_in_place: bool = False,
+) -> None:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if cfg.use_lora:
+        save_lora_adapter(model, target_dir / "lora_adapter", rank=cfg.lora_rank, alpha=cfg.lora_alpha)
+        if cfg.merge_lora_on_save:
+            target_model = model if mutate_in_place else copy.deepcopy(model).cpu()
+            merge_lora(target_model)
+            target_model.save_pretrained(target_dir, tokenizer=tokenizer, metadata=metadata)
+            return
+    model.save_pretrained(target_dir, tokenizer=tokenizer, metadata=metadata)
 
 
 def run_sft(
@@ -64,12 +120,31 @@ def run_sft(
 ) -> dict[str, Any]:
     torch.manual_seed(cfg.seed)
     base_ckpt = db.get_checkpoint(cfg.base_checkpoint_id)
-    if not base_ckpt:
+    if base_ckpt:
+        base_dir = Path(base_ckpt["path"])
+        tok_path = Path(base_ckpt["tokenizer_path"])
+        parent_id = cfg.base_checkpoint_id
+        if cfg.prefer_best:
+            meta_best = base_ckpt.get("metadata", {}).get("best_path")
+            best_cand = Path(meta_best) if meta_best else (base_dir / "best")
+            best_val = base_ckpt.get("metadata", {}).get("best_val_loss")
+            last_val = base_ckpt.get("val_loss")
+            if (best_cand / "model.safetensors").exists() and (
+                last_val is None or best_val is None or float(best_val) <= float(last_val)
+            ):
+                base_dir = best_cand
+                if (best_cand / "tokenizer.json").exists():
+                    tok_path = best_cand / "tokenizer.json"
+    elif Path(cfg.base_checkpoint_id).is_dir():
+        base_dir = Path(cfg.base_checkpoint_id)
+        tok_path = base_dir / "tokenizer.json"
+        parent_id = base_dir.name
+    else:
         raise ValueError(f"Basis-Checkpoint '{cfg.base_checkpoint_id}' nicht gefunden.")
 
     device, _, amp_ctx_factory = resolve_device_and_amp(cfg.device, cfg.use_bf16)
-    tokenizer = TLVTokenizer.load(base_ckpt["tokenizer_path"])
-    model = TLVTransformer.load_pretrained(base_ckpt["path"], device=device)
+    tokenizer = TLVTokenizer.load(tok_path)
+    model = TLVTransformer.load_pretrained(base_dir, device=device)
 
     stage_name = "lora" if cfg.use_lora else "sft"
     if cfg.use_lora:
@@ -87,12 +162,32 @@ def run_sft(
     if not records:
         raise ValueError("Keine SFT-Datensätze gefunden.")
 
-    ds = SFTDataset(records, tokenizer, max_seq_len=min(cfg.max_seq_len, model.config.max_seq_len))
+    effective_seq_len = min(cfg.max_seq_len, model.config.max_seq_len)
+    try:
+        full_ds = SFTDataset(records, tokenizer, max_seq_len=effective_seq_len, drop_incomplete=True)
+    except ValueError:
+        full_ds = SFTDataset(records, tokenizer, max_seq_len=effective_seq_len, drop_incomplete=False)
+
+    val_ds: Subset | None = None
+    train_ds: Any = full_ds
+    if cfg.val_ratio > 0.0 and len(full_ds) >= 4:
+        indices = list(range(len(full_ds)))
+        random.Random(cfg.seed).shuffle(indices)
+        n_val = max(1, min(len(indices) - 1, int(round(len(indices) * cfg.val_ratio))))
+        val_ds = Subset(full_ds, indices[:n_val])
+        train_ds = Subset(full_ds, indices[n_val:])
+
+    collate_fn = partial(collate_sft_batch, pad_id=tokenizer.pad_id)
     loader = DataLoader(
-        ds,
-        batch_size=min(cfg.micro_batch_size, len(ds)),
+        train_ds,
+        batch_size=min(cfg.micro_batch_size, len(train_ds)),
         shuffle=True,
-        collate_fn=partial(collate_sft_batch, pad_id=tokenizer.pad_id),
+        collate_fn=collate_fn,
+    )
+    val_loader = (
+        DataLoader(val_ds, batch_size=min(cfg.micro_batch_size, len(val_ds)), shuffle=False, collate_fn=collate_fn)
+        if val_ds is not None
+        else None
     )
 
     optimizer = create_adamw(model, lr=cfg.lr, weight_decay=cfg.weight_decay)
@@ -107,6 +202,7 @@ def run_sft(
     ckpt_id = f"{stage_name}-{rid}"
     ckpt_dir = app_config.checkpoints_path / f"{cfg.output_name}_{ckpt_id}"
 
+    eval_interval = cfg.eval_interval or max(1, min(100, cfg.steps // 10))
     data_iter = iter(loader)
 
     def next_batch() -> tuple[torch.Tensor, torch.Tensor]:
@@ -118,8 +214,13 @@ def run_sft(
             return next(data_iter)
 
     last_loss: float | None = None
+    last_val_loss: float | None = None
+    best_val_loss: float | None = None
+    best_step: int | None = None
+    no_improve_evals = 0
     current_step = 0
     stopped = False
+    early_stopped = False
 
     try:
         model.train()
@@ -164,18 +265,56 @@ def run_sft(
             dt = max(time.perf_counter() - t0, 1e-6)
             tps = tok_count / dt
             vram = current_vram_gb(device)
-            ppl = safe_perplexity(accum_loss)
+
+            val_loss_step: float | None = None
+            should_eval = val_loader is not None and (step % eval_interval == 0 or step == cfg.steps)
+            if should_eval:
+                assert val_loader is not None
+                val_loss_step = _evaluate_sft_loss(model, val_loader, device, amp_ctx_factory, max_batches=16)
+                last_val_loss = val_loss_step
+                if best_val_loss is None or val_loss_step < (best_val_loss - 1e-4):
+                    best_val_loss = val_loss_step
+                    best_step = step
+                    no_improve_evals = 0
+                    _save_sft_snapshot(
+                        ckpt_dir / "best",
+                        model,
+                        tokenizer,
+                        cfg,
+                        {
+                            "stage": stage_name,
+                            "parent_id": parent_id,
+                            "step": step,
+                            "use_lora": cfg.use_lora,
+                            "train_loss": accum_loss,
+                            "val_loss": val_loss_step,
+                            "best": True,
+                        },
+                        mutate_in_place=False,
+                    )
+                else:
+                    no_improve_evals += 1
+                    if cfg.early_stop_patience > 0 and no_improve_evals >= cfg.early_stop_patience:
+                        early_stopped = True
+
+            ppl = safe_perplexity(val_loss_step if val_loss_step is not None else accum_loss)
 
             db.add_training_metric(
                 run_id=rid,
                 step=step,
                 train_loss=accum_loss,
+                val_loss=val_loss_step,
                 perplexity=ppl,
                 lr=lr_now,
                 tokens_per_sec=tps,
                 vram_gb=vram,
             )
-            db.update_training_run(rid, current_step=step, last_train_loss=accum_loss)
+            db.update_training_run(
+                rid,
+                current_step=step,
+                last_train_loss=accum_loss,
+                last_val_loss=last_val_loss,
+            )
 
             if on_metric:
                 on_metric(
@@ -185,7 +324,8 @@ def run_sft(
                         "step": step,
                         "total_steps": cfg.steps,
                         "train_loss": round(accum_loss, 5),
-                        "val_loss": None,
+                        "val_loss": round(val_loss_step, 5) if val_loss_step is not None else None,
+                        "best_val_loss": round(best_val_loss, 5) if best_val_loss is not None else None,
                         "perplexity": round(ppl, 3),
                         "lr": lr_now,
                         "tokens_per_sec": round(tps, 1),
@@ -193,22 +333,36 @@ def run_sft(
                     }
                 )
 
-        if cfg.use_lora:
-            save_lora_adapter(model, ckpt_dir / "lora_adapter", rank=cfg.lora_rank, alpha=cfg.lora_alpha)
-            if cfg.merge_lora_on_save:
-                merge_lora(model)
+            if early_stopped:
+                break
 
-        model.save_pretrained(
-            ckpt_dir,
-            tokenizer=tokenizer,
-            metadata={
-                "stage": stage_name,
-                "parent_id": cfg.base_checkpoint_id,
-                "step": current_step,
-                "use_lora": cfg.use_lora,
-                "train_loss": last_loss,
-            },
-        )
+        best_dir = ckpt_dir / "best"
+        best_path_str = str(best_dir) if best_dir.exists() else None
+        final_meta = {
+            "stage": stage_name,
+            "parent_id": parent_id,
+            "step": current_step,
+            "use_lora": cfg.use_lora,
+            "train_loss": last_loss,
+            "val_loss": last_val_loss,
+            "best_val_loss": best_val_loss,
+            "best_step": best_step,
+            "best_path": best_path_str,
+            "early_stopped": early_stopped,
+        }
+        _save_sft_snapshot(ckpt_dir, model, tokenizer, cfg, final_meta, mutate_in_place=True)
+
+        # Wenn ein früherer best/-Checkpoint besser als das Laufende war, für die aktive Nutzung übernehmen
+        if (
+            (best_dir / "model.safetensors").exists()
+            and best_val_loss is not None
+            and last_val_loss is not None
+            and best_val_loss < last_val_loss
+        ):
+            shutil.copy2(best_dir / "model.safetensors", ckpt_dir / "model.safetensors")
+            if (best_dir / "lora_adapter").is_dir():
+                shutil.copytree(best_dir / "lora_adapter", ckpt_dir / "lora_adapter", dirs_exist_ok=True)
+
         ckpt_rec = db.register_checkpoint(
             checkpoint_id=ckpt_id,
             name=cfg.output_name,
@@ -216,17 +370,28 @@ def run_sft(
             preset=model.config.preset_name,
             path=str(ckpt_dir),
             tokenizer_path=str(ckpt_dir / "tokenizer.json"),
-            parent_id=cfg.base_checkpoint_id,
+            parent_id=parent_id,
             param_count=model.count_parameters(),
             step=current_step,
             train_loss=last_loss,
-            metadata={"run_id": rid, "use_lora": cfg.use_lora, "samples": len(ds)},
+            val_loss=last_val_loss,
+            metadata={
+                "run_id": rid,
+                "use_lora": cfg.use_lora,
+                "samples": len(train_ds),
+                "val_samples": len(val_ds) if val_ds is not None else 0,
+                "best_val_loss": best_val_loss,
+                "best_step": best_step,
+                "best_path": best_path_str,
+                "early_stopped": early_stopped,
+            },
         )
         db.update_training_run(
             rid,
             status="stopped" if stopped else "completed",
             current_step=current_step,
             last_train_loss=last_loss,
+            last_val_loss=last_val_loss,
             checkpoint_id=ckpt_id,
             finished=True,
         )
@@ -236,6 +401,11 @@ def run_sft(
             "checkpoint": ckpt_rec,
             "step": current_step,
             "train_loss": last_loss,
+            "val_loss": last_val_loss,
+            "best_val_loss": best_val_loss,
+            "best_step": best_step,
+            "best_path": best_path_str,
+            "early_stopped": early_stopped,
         }
     except Exception as exc:
         db.update_training_run(rid, status="failed", error_message=str(exc), finished=True)

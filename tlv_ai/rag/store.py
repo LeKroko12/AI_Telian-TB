@@ -19,6 +19,37 @@ from tlv_ai.storage.db import Database, utc_now
 
 _FTS_TOKEN_RE = re.compile(r"[0-9A-Za-zÄÖÜäöüß_]{2,}")
 
+_RAG_STOPWORDS = {
+    "der", "die", "das", "ein", "eine", "einer", "eines", "einem", "einen", "und", "oder", "aber",
+    "ist", "sind", "war", "waren", "bist", "bin", "sein", "was", "wer", "wie", "wo", "wann", "warum",
+    "wieso", "welche", "welcher", "welches", "ich", "du", "er", "sie", "es", "wir", "ihr", "mir", "mich",
+    "dir", "dich", "mit", "für", "auf", "in", "im", "zu", "zum", "zur", "von", "vom", "den", "dem", "des",
+    "kann", "kannst", "können", "hallo", "hi", "hey", "bitte", "danke", "heute", "morgen", "gestern",
+    "the", "is", "are", "was", "were", "be", "been", "to", "of", "and", "a", "an", "in", "that",
+    "have", "has", "had", "it", "for", "not", "on", "with", "as", "you", "do", "does", "did", "at",
+    "this", "but", "by", "from", "what", "who", "how", "where", "when", "why", "today", "hello",
+    "my", "your", "can", "could", "would", "about", "there", "their", "they", "them",
+}
+
+
+def extract_query_terms(query: str) -> list[str]:
+    """Extrahiert aussagekräftige Suchbegriffe ohne DE/EN-Alltags-Stoppwörter."""
+    seen: set[str] = set()
+    keywords: list[str] = []
+    short_terms: list[str] = []
+    for tok in _FTS_TOKEN_RE.findall(query):
+        low = tok.lower()
+        if low in _RAG_STOPWORDS or low in seen:
+            continue
+        seen.add(low)
+        if len(tok) >= 3:
+            keywords.append(tok)
+        else:
+            short_terms.append(tok)
+    if not keywords:
+        return []
+    return keywords + short_terms
+
 
 @dataclass
 class RAGSearchResult:
@@ -31,11 +62,13 @@ class RAGSearchResult:
     source_path: str
     content: str
     metadata: dict[str, Any]
+    vector_sim: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "chunk_id": self.chunk_id,
             "score": round(self.score, 5),
+            "vector_sim": round(self.vector_sim, 4),
             "bm25_rank": self.bm25_rank,
             "vector_rank": self.vector_rank,
             "collection": self.collection,
@@ -175,8 +208,14 @@ class RAGStore:
         collection_name: str | None = None,
         top_k: int = 5,
         rrf_k: int = 60,
+        min_vector_sim: float = 0.02,
+        filter_stopwords: bool = False,
     ) -> list[RAGSearchResult]:
         if not query or not query.strip():
+            return []
+
+        tokens = extract_query_terms(query) if filter_stopwords else _FTS_TOKEN_RE.findall(query)
+        if filter_stopwords and not tokens:
             return []
 
         with self.db.connection() as conn:
@@ -192,7 +231,6 @@ class RAGStore:
 
             # 1. BM25 via SQLite FTS5
             bm25_ranks: dict[int, int] = {}
-            tokens = _FTS_TOKEN_RE.findall(query)
             if tokens:
                 fts_query = " OR ".join(f'"{t}"' for t in tokens[:12])
                 try:
@@ -238,15 +276,18 @@ class RAGStore:
                 ).fetchall()
 
             vector_ranks: dict[int, int] = {}
+            sim_by_id: dict[int, float] = {}
             if chunk_rows and float(np.linalg.norm(q_vec)) > 1e-8:
                 ids = [int(r["id"]) for r in chunk_rows]
                 mat = np.vstack([self.embedder.from_bytes(r["vector_blob"]) for r in chunk_rows])
                 sims = mat @ q_vec
+                for idx_i, chunk_id in enumerate(ids):
+                    sim_by_id[chunk_id] = float(sims[idx_i])
                 k_vec = min(len(ids), max(top_k * 5, 30))
                 top_idx = np.argpartition(-sims, k_vec - 1)[:k_vec]
                 top_idx = top_idx[np.argsort(-sims[top_idx])]
                 for rank_idx, i in enumerate(top_idx, start=1):
-                    if float(sims[i]) > 0.02:
+                    if float(sims[i]) >= min_vector_sim:
                         vector_ranks[ids[int(i)]] = rank_idx
 
             # 3. Reciprocal Rank Fusion (RRF)
@@ -294,6 +335,7 @@ class RAGStore:
                         source_path=r["source_path"],
                         content=r["content"],
                         metadata=json.loads(r["metadata_json"] or "{}"),
+                        vector_sim=sim_by_id.get(cid, 0.0),
                     )
                 )
             return results

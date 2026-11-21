@@ -46,3 +46,11 @@ def test_rag_hybrid_retrieval_german_and_code(tmp_path: Path) -> None:
 
     ctx = rag.format_context(hits_de)
     assert "architektur.md" in ctx
+
+    # Smalltalk / Stoppwörter dürfen auf einem Code-/Projekt-Index keine Zufallstreffer auslösen
+    assert rag.search("Hallo", collection_name="projekt", filter_stopwords=True, min_vector_sim=0.18) == []
+    assert rag.search("How are you", collection_name="projekt", filter_stopwords=True, min_vector_sim=0.18) == []
+    assert rag.search("Who is Trump", collection_name="projekt", filter_stopwords=True, min_vector_sim=0.18) == []
+    strong_hits = rag.search("Grouped-Query Attention RTX 4070", collection_name="projekt", filter_stopwords=True, min_vector_sim=0.18)
+    assert len(strong_hits) >= 1
+    assert strong_hits[0].vector_sim >= 0.18

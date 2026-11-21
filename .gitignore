@@ -9,9 +9,10 @@ build/
 .pytest_cache/
 
 # Lokale KI-Daten, Shards, Checkpoints & SQLite-DB
-data/
-checkpoints/
-exports/
+# (führender Slash: nur im Projektstamm – tlv_ai/data/ ist Quellcode!)
+/data/
+/checkpoints/
+/exports/
 *.safetensors
 *.bin
 *.pt
@@ -19,10 +20,6 @@ exports/
 *.db
 *.db-shm
 *.db-wal
-
-# Web-UI
-web/node_modules/
-web/dist/
 
 # IDE / OS
 .vscode/

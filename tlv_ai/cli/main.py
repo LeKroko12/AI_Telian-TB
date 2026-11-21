@@ -10,6 +10,7 @@ import typer
 import uvicorn
 from rich.console import Console
 from rich.panel import Panel
+from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn, TimeElapsedColumn
 from rich.prompt import Confirm
 from rich.syntax import Syntax
 from rich.table import Table
@@ -22,18 +23,20 @@ from tlv_ai.data.cleaning import deduplicate_texts, text_sha256
 from tlv_ai.data.corpora import OPEN_CORPUS_CATALOG, fetch_open_corpus
 from tlv_ai.data.extractors import extract_path
 from tlv_ai.data.shards import build_pretrain_shards
+from tlv_ai.data.sft_mix import build_sft_mix
 from tlv_ai.inference.quantize import quantize_model_int8, save_quantized_int8
 from tlv_ai.model.transformer import TLVTransformer
 from tlv_ai.server.app import create_app
-from tlv_ai.server.state import AppState, create_app_state
+from tlv_ai.core.state import AppState, create_app_state
 from tlv_ai.tokenizer.bpe import TLVTokenizer
+from tlv_ai.training.bench import run_benchmark
 from tlv_ai.training.dpo import DPOConfig, run_dpo
 from tlv_ai.training.eval import compare_checkpoints
 from tlv_ai.training.pretrain import PretrainConfig, run_pretrain
 from tlv_ai.training.sft import SFTConfig, run_sft
 
 console = Console()
-app = typer.Typer(help="AI_LM_TLV — 100 % lokale From-Scratch-KI (Tokenizer, Training, RAG, Agent, Web-UI).")
+app = typer.Typer(help="AI_LM_TLV — 100 % lokale From-Scratch-KI (Tokenizer, Training, RAG, Agent, Desktop-App).")
 
 data_app = typer.Typer(help="Trainingsdaten verwalten, importieren und tokenisieren.")
 tok_app = typer.Typer(help="Eigenen Byte-Level BPE Tokenizer trainieren & prüfen.")
@@ -132,14 +135,38 @@ def cmd_data_fetch(
     pack_id: str = typer.Argument(..., help="Korpus-ID (siehe `tlv data catalog`)"),
     samples: int | None = typer.Option(None, help="Anzahl Beispiele/Artikel"),
 ) -> None:
-    """Lädt einen freien Trainings-Korpus lokal herunter und registriert ihn in der DB."""
+    """Lädt einen freien Trainings-Korpus lokal herunter (Parquet + /rows-Fallback) und registriert ihn in der DB."""
     st = _state()
-    with console.status(f"Lade Korpus '{pack_id}' lokal herunter..."):
-        res = fetch_open_corpus(pack_id, raw_dir=st.config_manager.config.raw_data_path, db=st.db, max_samples=samples)
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[bold cyan]{task.description}[/bold cyan]"),
+        BarColumn(),
+        TaskProgressColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        console=console,
+    ) as progress:
+        task_id = progress.add_task(f"Lade '{pack_id}'...", total=samples or 100)
+
+        def on_prog(done: int, total: int) -> None:
+            progress.update(task_id, total=max(1, total), completed=min(done, max(1, total)))
+
+        res = fetch_open_corpus(
+            pack_id,
+            raw_dir=st.config_manager.config.raw_data_path,
+            db=st.db,
+            max_samples=samples,
+            progress_cb=on_prog,
+        )
+
     mb = res["bytes"] / (1024 * 1024)
+    method = res.get("method", "unknown")
+    missing = int(res.get("missing_pages", 0))
     console.print(
-        f"[green]Korpus '{pack_id}' gespeichert:[/green] {res['samples']} Einträge ({mb:.2f} MB) → {res['path']}"
+        f"[green]Korpus '{pack_id}' gespeichert ({method}):[/green] {res['samples']} Einträge ({mb:.2f} MB) → {res['path']}"
     )
+    if missing > 0:
+        console.print(f"[yellow]Warnung: {missing} Seite(n) konnten nach Retries nicht geladen werden.[/yellow]")
 
 
 @data_app.command("import")
@@ -201,28 +228,75 @@ def cmd_build_shards(
     name: str = typer.Option("default", help="Name des Shard-Ordners"),
     tokenizer: str | None = typer.Option(None, help="Pfad zu tokenizer.json"),
     val_ratio: float = typer.Option(0.05, help="Validierungsanteil (0.01 - 0.5)"),
+    workers: int = typer.Option(8, help="Anzahl paralleler Worker-Prozesse für BPE-Tokenisierung"),
 ) -> None:
-    """Tokenisiert Pre-Training-Datensätze in Memory-Mapped Binary Shards (.bin)."""
+    """Tokenisiert Pre-Training-Datensätze per Streaming & Multiprocessing in Binary Shards (.bin)."""
     st = _state()
     tok_path = _find_tokenizer(st, tokenizer)
     tok = TLVTokenizer.load(tok_path)
     datasets = st.db.list_datasets(kind="pretrain") or st.db.list_datasets()
-    texts: list[str] = []
+    file_paths: list[Path] = []
+    seen_paths: set[Path] = set()
     for ds in datasets:
         p = Path(ds["stored_path"])
         if p.exists():
-            for doc in extract_path(p):
-                texts.append(doc.content)
-    cleaned, stats = deduplicate_texts(texts, min_chars=15)
+            resolved = p.resolve()
+            if resolved not in seen_paths:
+                seen_paths.add(resolved)
+                file_paths.append(p)
+    if not file_paths:
+        console.print("[red]Keine gültigen Pre-Training-Dateien gefunden.[/red]")
+        raise typer.Exit(1)
+
     out_dir = st.config_manager.config.shards_path / name
-    manifest = build_pretrain_shards(cleaned, tok, out_dir, val_ratio=val_ratio)
+    with console.status(f"Erstelle Shards '{name}' ({len(file_paths)} Dateien, {workers} Worker)..."):
+        manifest = build_pretrain_shards(file_paths, tok, out_dir, val_ratio=val_ratio, workers=workers)
+    rec_steps = max(1, round(manifest["total_train_tokens"] / 16384))
     console.print(
         Panel(
             f"[green]Shards erstellt unter {out_dir}[/green]\n"
-            f"Dokumente: {stats['kept']} (Duplikate entfernt: {stats['dropped_duplicate']})\n"
-            f"Train-Tokens: {manifest['total_train_tokens']:,} | Val-Tokens: {manifest['total_val_tokens']:,} | Dtype: {manifest['dtype']}",
+            f"Blöcke: {manifest['document_count']:,} (Duplikate entfernt: {manifest.get('dropped_duplicate', 0):,}, Worker: {manifest.get('workers', workers)})\n"
+            f"Train-Tokens: {manifest['total_train_tokens']:,} | Val-Tokens: {manifest['total_val_tokens']:,} | Dtype: {manifest['dtype']}\n"
+            f"Empfehlung (~1 Epoche bei 16.384 Tok/Step): [bold]--steps {rec_steps}[/bold]",
             title="Token-Shards",
         )
+    )
+
+
+@data_app.command("build-sft-mix")
+def cmd_build_sft_mix(
+    name: str = typer.Option("sft_v3_1", help="Dateiname des Mixes (ohne .jsonl)"),
+    tokenizer: str | None = typer.Option(None, help="Pfad zu tokenizer.json"),
+    max_seq_len: int = typer.Option(1024, help="Maximale Token-Länge pro SFT-Beispiel"),
+    max_repeat: int = typer.Option(2, help="Maximale Wiederholung pro Quelle"),
+    seed: int = typer.Option(42, help="Zufalls-Seed für reproduzierbaren Mix"),
+) -> None:
+    """Baut einen sprachbalancierten SFT-Mix (DE/EN-Chat, Agent, Code & <|context|>-RAG)."""
+    st = _state()
+    tok_path = _find_tokenizer(st, tokenizer)
+    tok = TLVTokenizer.load(tok_path)
+    res = build_sft_mix(
+        db=st.db,
+        raw_dir=st.config_manager.config.raw_data_path,
+        tokenizer=tok,
+        name=name,
+        max_seq_len=max_seq_len,
+        max_repeat=max_repeat,
+        seed=seed,
+    )
+    tbl = Table(title=f"SFT-Mix '{name}' ({res['total_samples']} Beispiele)")
+    for col in ("Pool", "Unique", "Gemischt", "Anteil"):
+        tbl.add_column(col)
+    total = max(1, res["total_samples"])
+    for pool in ("chat_de", "chat_en", "agent", "code", "rag"):
+        cnt = res["sampled_per_pool"].get(pool, 0)
+        uniq = res["unique_per_pool"].get(pool, 0)
+        tbl.add_row(pool, str(uniq), str(cnt), f"{(cnt / total) * 100:.1f} %")
+    console.print(tbl)
+    console.print(
+        f"[green]Gespeichert unter:[/green] {res['path']} "
+        f"(Code-Block-Anteil: {res.get('code_fence_ratio', 0.0) * 100:.1f} %, "
+        f"überlang verworfen: {res['dropped_overlong']}, Duplikate entfernt: {res['dropped_duplicate']})"
     )
 
 
@@ -291,6 +365,7 @@ def cmd_train_pretrain(
     lr: float = typer.Option(6e-4, help="Maximale Lernrate"),
     grad_ckpt: bool = typer.Option(False, help="Gradient Checkpointing (spart VRAM)"),
     resume: str | None = typer.Option(None, help="Checkpoint-Pfad zum Fortsetzen"),
+    reset_optimizer: bool = typer.Option(False, "--reset-optimizer", help="Optimizer-Momente bei Resume zurücksetzen"),
 ) -> None:
     """Startet das From-Scratch Pre-Training (Stage 1) auf deiner GPU/CPU."""
     st = _state()
@@ -306,6 +381,7 @@ def cmd_train_pretrain(
         shard_dir=str(shard_path),
         tokenizer_path=str(tok_path),
         resume_from=resume,
+        reset_optimizer=reset_optimizer,
         steps=steps,
         seq_len=seq_len,
         micro_batch_size=batch_size,
@@ -322,20 +398,28 @@ def cmd_train_pretrain(
     def on_m(m: dict[str, Any]) -> None:
         if m["step"] == 1 or m["step"] % log_every == 0 or m["val_loss"] is not None:
             val_str = f" | val_loss={m['val_loss']:.4f}" if m["val_loss"] is not None else ""
+            best_str = f" (best={m['best_val_loss']:.4f})" if m.get("best_val_loss") is not None and m["val_loss"] is not None else ""
             console.print(
                 f"[cyan]Step {m['step']}/{m['total_steps']}[/cyan] "
-                f"loss={m['train_loss']:.4f}{val_str} | ppl={m['perplexity']:.2f} | "
+                f"loss={m['train_loss']:.4f}{val_str}{best_str} | ppl={m['perplexity']:.2f} | "
                 f"lr={m['lr']:.2e} | {m['tokens_per_sec']:.0f} tok/s | VRAM={m['vram_gb']:.2f} GB"
             )
+            if m.get("sample_text"):
+                console.print(f"[dim]Probe: {m['sample_text'][:220]}[/dim]")
 
     res = run_pretrain(cfg, app_config=st.config_manager.config, db=st.db, on_metric=on_m)
     ckpt = res["checkpoint"]
     st.config_manager.update({"active_checkpoint_id": ckpt["id"]})
+    best_line = (
+        f"\nBester Val-Loss: [bold]{res['best_val_loss']:.4f}[/bold] (Step {res['best_step']}) → {res['best_path']}"
+        if res.get("best_val_loss") is not None
+        else ""
+    )
     console.print(
         Panel(
             f"[green]Pre-Training abgeschlossen![/green]\n"
             f"Checkpoint-ID: [bold]{ckpt['id']}[/bold] ({ckpt['param_count']:,} Parameter)\n"
-            f"Pfad: {ckpt['path']}",
+            f"Pfad: {ckpt['path']}{best_line}",
             title="Checkpoint gespeichert",
         )
     )
@@ -343,7 +427,7 @@ def cmd_train_pretrain(
 
 @train_app.command("sft")
 def cmd_train_sft(
-    base: str | None = typer.Option(None, help="Basis-Checkpoint-ID (Standard: neuester Checkpoint)"),
+    base: str | None = typer.Option(None, help="Basis-Checkpoint-ID oder Pfad (Standard: neuester Checkpoint)"),
     data: Path | None = typer.Option(None, help="SFT-JSONL-Datei (Standard: alle SFT-Datensätze)"),
     name: str = typer.Option("tlv-sft", help="Checkpoint-Name"),
     lora: bool = typer.Option(False, help="LoRA statt Full Fine-Tuning verwenden"),
@@ -354,6 +438,10 @@ def cmd_train_sft(
     grad_accum: int = typer.Option(4, help="Gradient-Accumulation-Schritte"),
     grad_ckpt: bool = typer.Option(False, help="Gradient Checkpointing aktivieren"),
     lr: float = typer.Option(2e-4, help="Lernrate"),
+    val_ratio: float = typer.Option(0.05, help="Validierungsanteil (0 = deaktiviert)"),
+    eval_interval: int | None = typer.Option(None, help="Validierungsintervall in Steps"),
+    early_stop_patience: int = typer.Option(3, help="Frühstopp nach N Eval-Runden ohne Besserung"),
+    prefer_best: bool = typer.Option(True, "--prefer-best/--no-prefer-best", help="Bevorzugt best/-Unterordner des Basis-Checkpoints"),
 ) -> None:
     """Startet Supervised Fine-Tuning (Full SFT oder LoRA) auf Chat-/Agent-Daten."""
     st = _state()
@@ -385,19 +473,26 @@ def cmd_train_sft(
         grad_accum_steps=grad_accum,
         gradient_checkpointing=grad_ckpt,
         lr=lr,
+        val_ratio=val_ratio,
+        eval_interval=eval_interval,
+        early_stop_patience=early_stop_patience,
+        prefer_best=prefer_best,
     )
 
     def on_m(m: dict[str, Any]) -> None:
-        if m["step"] == 1 or m["step"] % max(1, steps // 20) == 0 or m["step"] == steps:
+        if m["step"] == 1 or m["step"] % max(1, steps // 20) == 0 or m["step"] == steps or m["val_loss"] is not None:
+            val_str = f" | val_loss={m['val_loss']:.4f}" if m["val_loss"] is not None else ""
             console.print(
                 f"[magenta]{m['stage'].upper()} Step {m['step']}/{m['total_steps']}[/magenta] "
-                f"loss={m['train_loss']:.4f} | ppl={m['perplexity']:.2f} | {m['tokens_per_sec']:.0f} tok/s | VRAM={m['vram_gb']:.2f} GB"
+                f"loss={m['train_loss']:.4f}{val_str} | ppl={m['perplexity']:.2f} | "
+                f"{m['tokens_per_sec']:.0f} tok/s | VRAM={m['vram_gb']:.2f} GB"
             )
 
     res = run_sft(cfg, app_config=st.config_manager.config, db=st.db, on_metric=on_m)
     ckpt = res["checkpoint"]
     st.config_manager.update({"active_checkpoint_id": ckpt["id"]})
-    console.print(f"[green]{ckpt['stage'].upper()} fertig![/green] Checkpoint-ID: [bold]{ckpt['id']}[/bold]")
+    best_info = f" | best_val_loss={res['best_val_loss']:.4f}" if res.get("best_val_loss") is not None else ""
+    console.print(f"[green]{ckpt['stage'].upper()} fertig![/green] Checkpoint-ID: [bold]{ckpt['id']}[/bold]{best_info}")
 
 
 @train_app.command("dpo")
@@ -407,6 +502,7 @@ def cmd_train_dpo(
     name: str = typer.Option("tlv-dpo", help="Checkpoint-Name"),
     steps: int = typer.Option(30, help="DPO-Schritte"),
     beta: float = typer.Option(0.1, help="DPO-Beta"),
+    force: bool = typer.Option(False, "--force", help="DPO auch unter 50 Präferenzpaaren erzwingen"),
 ) -> None:
     """Startet Direct Preference Optimization (DPO) auf Präferenzpaaren & Chat-Feedback."""
     st = _state()
@@ -421,7 +517,7 @@ def cmd_train_dpo(
     ds_paths = [str(data.resolve())] if data else [
         d["stored_path"] for d in st.db.list_datasets(kind="dpo") if Path(d["stored_path"]).exists()
     ]
-    cfg = DPOConfig(base_checkpoint_id=base_id, dataset_paths=ds_paths, output_name=name, steps=steps, beta=beta)
+    cfg = DPOConfig(base_checkpoint_id=base_id, dataset_paths=ds_paths, output_name=name, steps=steps, beta=beta, force=force)
 
     def on_m(m: dict[str, Any]) -> None:
         if m["step"] == 1 or m["step"] % max(1, steps // 6) == 0 or m["step"] == steps:
@@ -489,6 +585,34 @@ def cmd_eval_compare(
         console.print(Panel(f"[bold]Prompt:[/bold] {p}", border_style="blue"))
         console.print(f"[cyan]Modell A ({ckpt_a}):[/cyan] {res['model_a']['outputs'][i]['response']}")
         console.print(f"[magenta]Modell B ({ckpt_b}):[/magenta] {res['model_b']['outputs'][i]['response']}")
+
+
+@eval_app.command("bench")
+def cmd_eval_bench(
+    checkpoint: str = typer.Argument(..., help="Checkpoint-ID oder Ordnerpfad"),
+    max_new_tokens: int = typer.Option(128, help="Maximale Antwort-Tokens pro Aufgabe"),
+    limit: int | None = typer.Option(None, help="Optionales Aufgabenlimit für Schnelllauf"),
+) -> None:
+    """Führt den festen 30-Aufgaben Held-out-Benchmark (Wissen, Code, Agent) aus."""
+    st = _state()
+    rep = run_benchmark(
+        checkpoint,
+        db=st.db,
+        exports_dir=st.config_manager.config.exports_path,
+        max_new_tokens=max_new_tokens,
+        limit=limit,
+    )
+    tbl = Table(title=f"Held-out-Benchmark: {rep['checkpoint']}")
+    for col in ("Kategorie", "Aufgaben", "Bestanden", "Score"):
+        tbl.add_column(col)
+    for cat in ("knowledge", "code", "agent"):
+        info = rep["categories"][cat]
+        tbl.add_row(cat, str(info["count"]), str(info["passed"]), f"{info['score_pct']:.1f} %")
+    console.print(tbl)
+    console.print(
+        f"[bold green]Gesamtscore:[/bold green] {rep['overall_score_pct']:.1f} % "
+        f"({rep['passed_count']}/{rep['total_tasks']} bestanden) → {rep.get('report_path', '-')}"
+    )
 
 
 # === RAG ===
@@ -613,17 +737,28 @@ def cmd_chat(
             console.print(f"\n[red]Fehler:[/red] {exc}")
 
 
-# === SERVER ===
+# === DESKTOP-APP & API ===
+@app.command("desktop")
+def cmd_desktop() -> None:
+    """Startet die Desktop-App (Chat, Daten, Training, Modelle, RAG) in einem eigenen Fenster."""
+    try:
+        from tlv_ai.desktop.app import main as desktop_main
+    except ImportError as exc:
+        console.print(f"[red]PySide6 fehlt:[/red] {exc}\nInstallieren mit: [bold]uv sync --extra desktop[/bold]")
+        raise typer.Exit(1) from exc
+    raise typer.Exit(desktop_main())
+
+
 @app.command("serve")
 def cmd_serve(
     host: str = typer.Option("127.0.0.1", help="Lokale Bind-Adresse"),
     port: int = typer.Option(8000, help="Port"),
 ) -> None:
-    """Startet das lokale Backend + die Web-UI im Browser (100 % lokal)."""
+    """Startet nur die lokale HTTP-/WebSocket-API (Headless, ohne Oberfläche)."""
     console.print(
         Panel(
-            f"[bold green]AI_LM_TLV Studio läuft lokal unter http://{host}:{port}[/bold green]\n"
-            f"100 % offline · Strg+C zum Beenden",
+            f"[bold green]AI_LM_TLV API läuft lokal unter http://{host}:{port}/docs[/bold green]\n"
+            f"100 % offline · Strg+C zum Beenden · Oberfläche: [bold]tlv desktop[/bold]",
             border_style="green",
         )
     )

@@ -41,6 +41,9 @@ class DPOConfig(BaseModel):
     lr: float = Field(default=5e-5, gt=0.0, le=1e-2)
     warmup_steps: int = Field(default=5, ge=0)
     grad_clip: float = Field(default=1.0, gt=0.0)
+    min_pairs: int = Field(default=50, ge=1)
+    force: bool = False
+    early_stop_loss: float = Field(default=0.02, ge=0.0, le=1.0)
     gradient_checkpointing: bool = True
     use_bf16: bool = True
     device: str = "auto"
@@ -86,6 +89,11 @@ def run_dpo(
             records.append({"prompt": row["prompt"], "chosen": row["chosen"], "rejected": row["rejected"]})
     if not records:
         raise ValueError("Keine DPO-Präferenzpaare (Dateien oder Chat-Feedback) vorhanden.")
+    if len(records) < cfg.min_pairs and not cfg.force:
+        raise ValueError(
+            f"Zu wenige DPO-Präferenzpaare ({len(records)} < {cfg.min_pairs}). "
+            "Sammle erst mindestens 50 echte Präferenzpaare (Chat-Feedback / JSONL) oder erzwinge den Lauf mit --force."
+        )
 
     device, _, amp_ctx_factory = resolve_device_and_amp(cfg.device, cfg.use_bf16)
     tokenizer = TLVTokenizer.load(base_ckpt["tokenizer_path"])
@@ -125,8 +133,11 @@ def run_dpo(
     ckpt_dir = app_config.checkpoints_path / f"{cfg.output_name}_{ckpt_id}"
 
     last_loss: float | None = None
+    recent_losses: list[float] = []
+    window_size = min(10, max(3, len(ds)))
     current_step = 0
     stopped = False
+    early_stopped = False
 
     try:
         model.train()
@@ -171,6 +182,9 @@ def run_dpo(
             loss_val = float(loss.detach().item())
             current_step = step
             last_loss = loss_val
+            recent_losses.append(loss_val)
+            if len(recent_losses) > window_size:
+                recent_losses.pop(0)
             dt = max(time.perf_counter() - t0, 1e-6)
             toks = len(item["chosen_ids"]) + len(item["rejected_ids"])
             tps = toks / dt
@@ -202,6 +216,14 @@ def run_dpo(
                         "vram_gb": vram,
                     }
                 )
+
+            if (
+                cfg.early_stop_loss > 0.0
+                and len(recent_losses) >= max(5, window_size)
+                and (sum(recent_losses) / len(recent_losses)) < cfg.early_stop_loss
+            ):
+                early_stopped = True
+                break
 
         if cfg.use_lora:
             merge_lora(model)
@@ -238,6 +260,7 @@ def run_dpo(
             "checkpoint": ckpt_rec,
             "step": current_step,
             "train_loss": last_loss,
+            "early_stopped": early_stopped,
         }
     except Exception as exc:
         db.update_training_run(rid, status="failed", error_message=str(exc), finished=True)

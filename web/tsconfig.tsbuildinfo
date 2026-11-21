@@ -1,1 +1,0 @@
-{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/components/chatview.tsx","./src/components/dataview.tsx","./src/components/losschart.tsx","./src/components/markdownmessage.tsx","./src/components/modelsview.tsx","./src/components/ragsettingsview.tsx","./src/components/trainingview.tsx"],"version":"5.9.3"}

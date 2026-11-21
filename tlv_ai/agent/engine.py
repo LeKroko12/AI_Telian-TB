@@ -13,7 +13,8 @@ from typing import Any, Callable
 import torch
 
 from tlv_ai.agent.permissions import PermissionGuard
-from tlv_ai.agent.tools import TOOL_DEFINITIONS, ToolRegistry, ToolRequest
+from tlv_ai.agent.prompts import build_system_prompt
+from tlv_ai.agent.tools import ToolRegistry, ToolRequest
 from tlv_ai.core.config import ConfigManager, SamplingConfig
 from tlv_ai.inference.generator import TextGenerator
 from tlv_ai.inference.quantize import load_quantized_int8
@@ -156,13 +157,6 @@ EventCallback = Callable[[dict[str, Any]], None]
 ApprovalCallback = Callable[[ToolRequest], bool]
 
 
-def _agent_tool_instructions() -> str:
-    lines = ["Verfügbare Werkzeuge (rufe sie im Format <|tool_call|>{\"name\": \"...\", \"arguments\": {...}}<|/tool_call|> auf):"]
-    for t in TOOL_DEFINITIONS:
-        lines.append(f"- {t['name']}({json.dumps(t['parameters'], ensure_ascii=False)}): {t['description']}")
-    return "\n".join(lines)
-
-
 class AgentEngine:
     """Orchestriert Chat-Modus, Agent-ReAct-Schleife, RAG-Retrieval und Tool-Freigaben."""
 
@@ -286,12 +280,23 @@ class AgentEngine:
         rag_sources: list[dict[str, Any]] = []
         rag_context_text: str | None = None
         if rag_on:
-            hits = self.rag.search(user_message, collection_name=rag_collection, top_k=cfg.rag_top_k)
+            raw_hits = self.rag.search(
+                user_message,
+                collection_name=rag_collection,
+                top_k=min(cfg.rag_top_k, 3),
+                min_vector_sim=0.18,
+                filter_stopwords=True,
+            )
+            hits = [
+                h
+                for h in raw_hits
+                if h.vector_sim >= 0.22 or (h.bm25_rank is not None and h.vector_sim >= 0.16)
+            ]
             if hits:
                 rag_sources = [h.to_dict() for h in hits]
                 model_obj = getattr(generator, "model", None)
                 ctx_len = model_obj.config.max_seq_len if model_obj is not None else 1024
-                rag_max_chars = min(2200, max(500, ctx_len))
+                rag_max_chars = min(900, max(400, ctx_len // 2))
                 rag_context_text = self.rag.format_context(hits, max_chars=rag_max_chars)
                 emit({"type": "rag_context", "sources": rag_sources})
 
@@ -301,9 +306,7 @@ class AgentEngine:
             for m in (conv["messages"] if conv else [])[-12:]
         ]
 
-        sys_prompt = cfg.system_prompt
-        if active_mode == "agent":
-            sys_prompt = f"{sys_prompt}\n\n{_agent_tool_instructions()}"
+        sys_prompt = build_system_prompt(active_mode, cfg.system_prompt)
 
         max_steps = cfg.permissions.max_agent_steps if active_mode == "agent" else 1
         collected_thoughts: list[str] = []

@@ -40,8 +40,7 @@ class PermissionPolicy(BaseModel):
 
 DEFAULT_SYSTEM_PROMPT = (
     "Du bist AI_LM_TLV, eine 100 % lokal laufende KI. "
-    "Antworte präzise, ehrlich und hilfreich auf Deutsch oder Englisch — passend zur Nutzeranfrage. "
-    "Wenn Werkzeuge im Agent-Modus verfügbar sind, nutze sie strukturiert mit <|tool_call|>...<|/tool_call|>."
+    "Antworte präzise, ehrlich und hilfreich auf Deutsch oder Englisch — passend zur Nutzeranfrage."
 )
 
 
@@ -125,6 +124,8 @@ class ConfigManager:
             try:
                 raw = json.loads(self.config_file.read_text(encoding="utf-8"))
                 cfg = AppConfig.model_validate(raw)
+                if self._relocate(cfg):
+                    self._save(cfg)
                 cfg.ensure_directories()
                 return cfg
             except Exception:
@@ -133,6 +134,24 @@ class ConfigManager:
         cfg.ensure_directories()
         self._save(cfg)
         return cfg
+
+    def _relocate(self, cfg: AppConfig) -> bool:
+        """Passt Pfade an, wenn der Projektordner verschoben/installiert wurde. Liefert True bei Änderungen."""
+        try:
+            moved = Path(cfg.project_root).resolve() != self.root
+        except OSError:
+            moved = True
+        if not moved:
+            return False
+        old_root = cfg.project_root
+        cfg.project_root = str(self.root)
+        if cfg.workspace_dir == old_root or not Path(cfg.workspace_dir).exists():
+            cfg.workspace_dir = str(self.root)
+        tok = cfg.active_tokenizer_path
+        if tok and not Path(tok).exists():
+            candidate = self.root / cfg.data_dir / "tokenizers" / Path(tok).name
+            cfg.active_tokenizer_path = str(candidate) if candidate.exists() else None
+        return True
 
     def _save(self, cfg: AppConfig) -> None:
         self.config_file.parent.mkdir(parents=True, exist_ok=True)
