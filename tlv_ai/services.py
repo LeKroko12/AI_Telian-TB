@@ -59,6 +59,15 @@ def resolve_tokenizer_path(state: AppState, requested: str | None = None) -> Pat
     raise ServiceError("Kein trainierter Tokenizer gefunden. Bitte zuerst einen Tokenizer trainieren.", 404)
 
 
+def _same_path(a: str | Path | None, b: str | Path | None) -> bool:
+    if not a or not b:
+        return False
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except OSError:
+        return str(a) == str(b)
+
+
 def list_tokenizers(state: AppState) -> list[dict[str, Any]]:
     cfg = state.config_manager.config
     items: list[dict[str, Any]] = []
@@ -71,7 +80,7 @@ def list_tokenizers(state: AppState) -> list[dict[str, Any]]:
                     "path": str(p),
                     "vocab_size": meta.get("vocab_size", 0),
                     "merges": len(meta.get("merges", [])),
-                    "active": str(p) == cfg.active_tokenizer_path,
+                    "active": _same_path(p, cfg.active_tokenizer_path),
                 }
             )
         except Exception:
@@ -293,8 +302,10 @@ def build_shards(
     if not file_paths:
         raise ServiceError("Keine gültigen Datensatz-Dateien für Shard-Erstellung vorhanden.")
 
-    out_dir = state.config_manager.config.shards_path / shard_name
+    safe_name = "".join(c for c in shard_name if c.isalnum() or c in "-_.").strip(".") or "default"
+    out_dir = state.config_manager.config.shards_path / safe_name
     manifest = build_pretrain_shards(file_paths, tokenizer, out_dir, val_ratio=val_ratio)
+    manifest["name"] = safe_name
     manifest["path"] = str(out_dir)
     return manifest
 
@@ -305,6 +316,8 @@ def delete_model(state: AppState, ckpt_id: str) -> None:
         state.runtime.unload()
     if not state.db.delete_checkpoint(ckpt_id):
         raise ServiceError("Checkpoint nicht gefunden.", 404)
+    if state.config_manager.config.active_checkpoint_id == ckpt_id:
+        state.config_manager.update({"active_checkpoint_id": None})
 
 
 def export_int8(state: AppState, ckpt_id: str) -> dict[str, Any]:
@@ -314,6 +327,8 @@ def export_int8(state: AppState, ckpt_id: str) -> dict[str, Any]:
     ckpt = state.db.get_checkpoint(ckpt_id)
     if not ckpt:
         raise ServiceError("Checkpoint nicht gefunden.", 404)
+    if ckpt.get("stage") == "quantized" or (Path(ckpt["path"]) / "model_int8.safetensors").exists():
+        raise ServiceError("Dieses Modell ist bereits im INT8-Format exportiert.")
     model = TLVTransformer.load_pretrained(ckpt["path"], device="cpu")
     quantize_model_int8(model)
     export_id = f"int8-{uuid.uuid4().hex[:8]}"

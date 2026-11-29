@@ -51,9 +51,9 @@ class ModelsView(Page):
         self.cmp_b = ComboBox()
         for c in (self.cmp_a, self.cmp_b):
             c.setMinimumWidth(240)
-        run = PushButton(FluentIcon.SYNC, "Vergleichen")
-        run.clicked.connect(self.compare)
-        cl.addLayout(hrow(secondary("A", wrap=False), self.cmp_a, secondary("B", wrap=False), self.cmp_b, None, run))
+        self.cmp_btn = PushButton(FluentIcon.SYNC, "Vergleichen")
+        self.cmp_btn.clicked.connect(self.compare)
+        cl.addLayout(hrow(secondary("A", wrap=False), self.cmp_a, secondary("B", wrap=False), self.cmp_b, None, self.cmp_btn))
         self.prompts = PlainTextEdit()
         self.prompts.setPlainText("Was ist ein Transformer?\nSchreibe eine Python-Funktion, die eine Liste umkehrt.\nErkläre kurz, was RAG ist.")
         self.prompts.setFixedHeight(80)
@@ -135,12 +135,17 @@ class ModelsView(Page):
 
     def delete_selected(self) -> None:
         c = self.table.selected()
-        if not c or not self.ctx.confirm(f"„{c['name']}“ ({c['id']}) wird aus der Liste entfernt.", "Modell entfernen?"):
+        if not c:
+            self.ctx.notify("Bitte zuerst ein Modell auswählen.")
+            return
+        if not self.ctx.confirm(f"„{c['name']}“ ({c['id']}) wird aus der Liste entfernt.", "Modell entfernen?"):
             return
         try:
             services.delete_model(self.ctx.state, c["id"])
         except services.ServiceError as exc:
             self.ctx.error(str(exc))
+        else:
+            self.ctx.notify(f"„{c['name']}“ wurde aus der Liste entfernt.")
         self.ctx.signals.model_changed.emit()
 
     def export_selected(self) -> None:
@@ -165,12 +170,19 @@ class ModelsView(Page):
             self.ctx.error("Während ein Training läuft, ist kein Vergleich möglich.")
             return
         self.cmp_out.setHtml(f"<p style='color:{theme.pick(*theme.TEXT_SECONDARY)}'>Vergleiche … beide Modelle werden nacheinander geladen.</p>")
+        self.cmp_btn.setEnabled(False)
 
         def done(res: dict[str, Any]) -> None:
+            self.cmp_btn.setEnabled(True)
             self.ctx.signals.model_changed.emit()
             self.cmp_out.setHtml(self._render(res))
 
-        self.ctx.run(lambda: services.compare_models(self.ctx.state, a, b, prompts), done, "Vergleiche Modelle …")
+        def failed(msg: str) -> None:
+            self.cmp_btn.setEnabled(True)
+            self.ctx.signals.model_changed.emit()  # compare_models hat das geladene Modell entladen
+            self.cmp_out.setHtml(f"<p style='color:{theme.pick(*theme.CRITICAL)}'>Vergleich fehlgeschlagen: {html.escape(msg)}</p>")
+
+        self.ctx.run(lambda: services.compare_models(self.ctx.state, a, b, prompts), done, "Vergleiche Modelle …", on_error=failed)
 
     def _render(self, res: dict[str, Any]) -> str:
         ma, mb = res["model_a"], res["model_b"]

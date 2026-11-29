@@ -124,7 +124,12 @@ class ModelRuntime:
 
             self.model.eval()
             self.checkpoint_id = checkpoint_id
-            self.config_manager.update({"active_checkpoint_id": checkpoint_id, "active_tokenizer_path": str(tok_path)})
+            # Den unter „Daten & Tokenizer“ gewählten Tokenizer nicht mit der Kopie im Checkpoint-Ordner überschreiben
+            patch: dict[str, Any] = {"active_checkpoint_id": checkpoint_id}
+            cur_tok = self.config_manager.config.active_tokenizer_path
+            if not cur_tok or not Path(cur_tok).exists():
+                patch["active_tokenizer_path"] = str(tok_path)
+            self.config_manager.update(patch)
             return ckpt
 
     def ensure_loaded(self, checkpoint_id: str | None = None) -> tuple[TLVTransformer, TLVTokenizer]:

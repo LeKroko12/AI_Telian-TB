@@ -81,8 +81,23 @@ def run_pretrain(
     saved_state: dict[str, Any] | None = None
 
     if cfg.resume_from:
-        resume_dir = Path(cfg.resume_from)
+        # Checkpoint-ID (Desktop/API) über die Datenbank auflösen, sonst direkten Ordnerpfad (CLI) akzeptieren
+        resume_ckpt = db.get_checkpoint(cfg.resume_from)
+        if resume_ckpt:
+            resume_dir = Path(resume_ckpt["path"])
+            parent_id = resume_ckpt["id"]
+        elif Path(cfg.resume_from).is_dir():
+            resume_dir = Path(cfg.resume_from)
+        else:
+            raise ValueError(f"Basis-Checkpoint '{cfg.resume_from}' zum Fortsetzen nicht gefunden.")
+        if not resume_dir.is_dir():
+            raise ValueError(f"Checkpoint-Ordner zum Fortsetzen fehlt: {resume_dir}")
         model = TLVTransformer.load_pretrained(resume_dir, device=device)
+        if model.config.vocab_size != tokenizer.vocab_size:
+            raise ValueError(
+                f"Der gewählte Tokenizer ({tokenizer.vocab_size} Tokens) passt nicht zum fortgesetzten Modell "
+                f"({model.config.vocab_size} Tokens). Bitte den Tokenizer wählen, mit dem das Modell trainiert wurde."
+            )
         state_file = resume_dir / "training_state.pt"
         saved_state = torch.load(state_file, map_location="cpu", weights_only=True) if state_file.exists() else None
         meta_file = resume_dir / "metadata.json"
@@ -94,7 +109,7 @@ def run_pretrain(
             except Exception:
                 start_step = 0
 
-        if meta_file.exists():
+        if parent_id is None and meta_file.exists():
             try:
                 meta_obj = json.loads(meta_file.read_text(encoding="utf-8"))
                 if meta_obj.get("run_id"):

@@ -6,9 +6,8 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Sequence
 
 from PySide6.QtCharts import QChart, QChartView, QLineSeries, QValueAxis
-from PySide6.QtCore import QMargins, QObject, QPointF, Qt, Signal
-from PySide6.QtCore import QLocale
-from PySide6.QtGui import QColor, QDoubleValidator, QIntValidator, QPainter, QPen
+from PySide6.QtCore import QItemSelectionModel, QMargins, QObject, QPointF, QRegularExpression, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPen, QRegularExpressionValidator
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFrame,
@@ -213,7 +212,9 @@ class SettingRow(SettingCard):
 class NumberBox(LineEdit):
     """Zahlenfeld im Fluent-Stil (Ersatz für SpinBox, deren Text unter Qt 6.12 nicht gezeichnet wird).
 
-    Pfeil hoch/runter und Mausrad ändern den Wert um ``step``; Eingaben werden beim Verlassen begrenzt.
+    Pfeil hoch/runter und Mausrad ändern den Wert um ``step``. Getippte Werte (auch mit deutschem
+    Komma) werden bei Enter, beim Verlassen des Felds und spätestens beim Auslesen über ``value()``
+    übernommen und auf den erlaubten Bereich begrenzt.
     """
 
     valueChanged = Signal(float)
@@ -222,6 +223,7 @@ class NumberBox(LineEdit):
         super().__init__()
         self._lo, self._hi, self._step, self._dec = lo, hi, step, decimals
         self._value = value
+        self._committing = False
         self.setFixedWidth(width)
         self.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self._update_validator()
@@ -229,18 +231,17 @@ class NumberBox(LineEdit):
         self.setValue(value)
 
     def _update_validator(self) -> None:
-        if self._dec:
-            v = QDoubleValidator(self._lo, self._hi, self._dec, self)
-            v.setNotation(QDoubleValidator.Notation.StandardNotation)
-            v.setLocale(QLocale.c())
-        else:
-            v = QIntValidator(int(self._lo), int(self._hi), self)
-        self.setValidator(v)
+        # Bewusst nur ein Zeichen-Filter statt QDoubleValidator/QIntValidator: Diese lehnen das deutsche
+        # Komma ab bzw. melden Zwischenstände als "Intermediate", wodurch Qt kein editingFinished sendet.
+        sign = "-?" if self._lo < 0 else ""
+        pattern = rf"^{sign}[0-9]*[.,]?[0-9]*$" if self._dec else rf"^{sign}[0-9]*$"
+        self.setValidator(QRegularExpressionValidator(QRegularExpression(pattern), self))
 
     def _fmt(self, v: float) -> str:
         return f"{v:.{self._dec}f}" if self._dec else str(int(round(v)))
 
     def value(self) -> Any:
+        self._commit()  # noch nicht übernommene Eingabe (z. B. direkter Klick auf einen Button) berücksichtigen
         return round(self._value, self._dec) if self._dec else int(round(self._value))
 
     def setValue(self, v: float) -> None:  # noqa: N802 (Qt-Stil)
@@ -263,10 +264,23 @@ class NumberBox(LineEdit):
         self._step = step
 
     def _commit(self) -> None:
+        if self._committing:
+            return
+        text = self.text().strip()
+        if text == self._fmt(self._value):
+            return
+        self._committing = True
         try:
-            self.setValue(float(self.text().replace(",", ".")))
-        except ValueError:
-            self.setText(self._fmt(self._value))
+            try:
+                self.setValue(float(text.replace(",", ".")))
+            except ValueError:
+                self.setText(self._fmt(self._value))
+        finally:
+            self._committing = False
+
+    def focusOutEvent(self, e: Any) -> None:  # noqa: N802
+        self._commit()
+        super().focusOutEvent(e)
 
     def keyPressEvent(self, e: Any) -> None:  # noqa: N802
         if e.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
@@ -305,7 +319,15 @@ class DataTable(TableWidget):
         hh.setSectionResizeMode(stretch_col, QHeaderView.ResizeMode.Stretch)
         self._rows: list[Any] = []
 
+    @staticmethod
+    def _key(obj: Any) -> Any:
+        """Stabiler Schlüssel einer Zeile (Datensätze/Modelle: id, Tokenizer/Shards: path)."""
+        return (obj.get("id") or obj.get("path")) if isinstance(obj, dict) else None
+
     def set_rows(self, rows: Sequence[Any], cells: Callable[[Any], Sequence[Any]]) -> None:
+        # Qt merkt sich die Markierung pro Zeilennummer. Ohne Abgleich zeigt sie nach dem Neuladen auf ein
+        # anderes Objekt (z. B. nach „Auswahl entfernen“ auf den nächsten Datensatz) – daher über den Schlüssel halten.
+        keep = {k for o in self.selected_all() if (k := self._key(o)) is not None}
         self._rows = list(rows)
         self.setRowCount(len(self._rows))
         for r, obj in enumerate(self._rows):
@@ -314,6 +336,14 @@ class DataTable(TableWidget):
                 if isinstance(val, (int, float)) and not isinstance(val, bool):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 self.setItem(r, c, item)
+        target = [r for r, obj in enumerate(self._rows) if self._key(obj) in keep]
+        if target != sorted(i.row() for i in self.selectionModel().selectedRows()):
+            sm = self.selectionModel()
+            sm.clearSelection()
+            flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
+            for r in target:
+                sm.select(self.model().index(r, 0), flags)
+        self.updateSelectedRows()  # Fluent-Delegate zeichnet die Markierung nach
 
     def row_obj(self, row: int) -> Any | None:
         return self._rows[row] if 0 <= row < len(self._rows) else None
@@ -356,8 +386,8 @@ class LossChart(QChartView):
         self.setStyleSheet("background: transparent; border: none;")
         self.clear()
         self._restyle()
-        qconfig.themeChanged.connect(self._restyle)
-        qconfig.themeColorChanged.connect(self._restyle)
+        # Abgesichert gegen bereits zerstörte Charts; trennt sich bei destroyed automatisch
+        theme.on_theme_change(self, self._restyle, qconfig.themeChanged, qconfig.themeColorChanged)
 
     def _restyle(self, *_: Any) -> None:
         dark = isDarkTheme()

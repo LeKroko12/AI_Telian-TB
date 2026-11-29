@@ -24,7 +24,6 @@ from qfluentwidgets import (
     TransparentPushButton,
     TransparentTogglePushButton,
     TransparentToolButton,
-    qconfig,
 )
 
 from tlv_ai import services
@@ -114,15 +113,13 @@ class Expander(QWidget):
         self.body.hide()
         lay.addWidget(self.btn, 0, Qt.AlignmentFlag.AlignLeft)
         lay.addWidget(self.body)
-        self._style()
-        qconfig.themeChanged.connect(self._style)
+        # theme.themed() meldet sich beim Zerstören (Chat-Wechsel / „Neuer Chat“) wieder ab
+        theme.themed(self.body, *(
+            f"font-family: {theme.MONO}; font-size: 8.5pt; color: {theme.TEXT_SECONDARY[i]};"
+            f"background: {theme.SUBTLE_FILL[i]}; border-radius: 6px; padding: 8px 10px;"
+            for i in (0, 1)
+        ))
         self.hide()
-
-    def _style(self, *_: Any) -> None:
-        self.body.setStyleSheet(
-            f"font-family: {theme.MONO}; font-size: 8.5pt; color: {theme.pick(*theme.TEXT_SECONDARY)};"
-            f"background: {theme.pick(*theme.SUBTLE_FILL)}; border-radius: 6px; padding: 8px 10px;"
-        )
 
     def _flip(self) -> None:
         vis = not self.body.isVisible()
@@ -240,10 +237,12 @@ class AssistantMessage(QWidget):
         rag = msg.get("rag_sources") or []
         self.rag.set(f"{len(rag)} Quelle(n) aus dem Gedächtnis", _rag_text(rag) if rag else "")
         self.actions.setVisible(not streaming and bool(msg.get("id")))
+        # In SQLite ist messages.feedback standardmäßig 0 (nicht NULL) → 0/None heißt „noch nicht bewertet“
         fb = msg.get("feedback")
         self.fb_label.setText({1: "Als gut markiert", -1: "Verbesserung gespeichert"}.get(fb, ""))
-        self.good_btn.setEnabled(fb is None)
-        self.fix_btn.setEnabled(fb is None)
+        can_rate = fb not in (1, -1)
+        self.good_btn.setEnabled(can_rate)
+        self.fix_btn.setEnabled(can_rate)
 
 
 class Composer(QFrame):
@@ -417,7 +416,7 @@ class ChatView(QWidget):
         self._filling_models = True
         combo = self.composer.model
         combo.clear()
-        ckpts = [c for c in st.db.list_checkpoints() if c["stage"] != "quantized"]
+        ckpts = st.db.list_checkpoints()  # inkl. INT8-Exporte – ModelRuntime lädt model_int8.safetensors direkt
         if not ckpts:
             combo.addItem("Kein Modell", userData="")
             combo.setEnabled(False)
@@ -467,6 +466,8 @@ class ChatView(QWidget):
 
     def open_conversation(self, cid: str) -> None:
         if self.generating:
+            # Sidebar-Auswahl auf den laufenden Chat zurücksetzen, statt still einen anderen markiert zu lassen
+            self.conversation_changed.emit(self.conv_id)
             return
         conv = self.ctx.state.db.get_conversation(cid)
         if not conv:
@@ -593,7 +594,9 @@ class ChatView(QWidget):
             self._set_generating(False)
             if self.stream_widget and not self.stream["content"]:
                 self.stream_widget.setParent(None)
-                self.items.remove(self.stream_widget)
+                self.stream_widget.deleteLater()
+                if self.stream_widget in self.items:
+                    self.items.remove(self.stream_widget)
             self.stream_widget = None
             self.ctx.error(str(ev.get("error")))
             return

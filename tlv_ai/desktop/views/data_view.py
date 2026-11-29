@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import html
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QFileDialog, QListWidgetItem, QStackedWidget, QVBoxLayout, QWidget
 from qfluentwidgets import (
     CheckBox,
@@ -53,6 +55,7 @@ class DataView(Page):
         self.datasets: list[dict[str, Any]] = []
         self.seg = SegmentedWidget()
         self.stack = QStackedWidget()
+        self._tabs: dict[str, QWidget] = {}
         for key, label, page in (
             ("datasets", "Datensätze", self._datasets_tab()),
             ("catalog", "Offene Korpora", self._catalog_tab()),
@@ -60,7 +63,10 @@ class DataView(Page):
             ("shards", "Binary Shards", self._shards_tab()),
         ):
             self.stack.addWidget(page)
-            self.seg.addItem(key, label, onClick=lambda p=page: self.stack.setCurrentWidget(p))
+            self._tabs[key] = page
+            # Kein onClick=lambda p=page: … – PivotItem.itemClicked(bool) würde p mit True überschreiben
+            self.seg.addItem(key, label)
+        self.seg.currentItemChanged.connect(lambda key: self.stack.setCurrentWidget(self._tabs[key]))
         self.seg.setCurrentItem("datasets")
         self.seg.setFixedWidth(520)
         self.add(self.seg)
@@ -117,22 +123,42 @@ class DataView(Page):
             return [services.import_path(st, p, kind=kind, name=name if len(paths) == 1 else None, tags=tags, also_index_rag=rag) for p in paths]
 
         def done(res: list[dict[str, Any]]) -> None:
+            # Name und Schlagwörter gelten nur für diesen Import – sonst landen sie unbemerkt beim nächsten
             self.imp_name.clear()
+            self.imp_tags.clear()
             self.ctx.notify(f"{len(res)} Datensatz/Datensätze importiert ({fmt_bytes(sum(r['byte_size'] for r in res))}).")
             self.ctx.signals.data_changed.emit()
 
         self.ctx.run(job, done, "Importiere …")
 
     def bootstrap(self) -> None:
-        self.ctx.run(lambda: services.bootstrap_datasets(self.ctx.state),
-                     lambda _r: (self.ctx.notify("Beispieldaten angelegt."), self.ctx.signals.data_changed.emit()), "Lege Beispieldaten an …")
+        st = self.ctx.state
+
+        def done(res: dict[str, Any]) -> None:
+            added = len(res.get("datasets") or [])
+            self.ctx.notify(f"{added} Beispiel-Datensatz/-Datensätze angelegt." if added > 0
+                            else "Die Beispieldaten sind bereits vorhanden – es wurde nichts Neues angelegt.")
+            self.ctx.signals.data_changed.emit()
+
+        self.ctx.run(lambda: services.bootstrap_datasets(st), done, "Lege Beispieldaten an …")
 
     def delete_datasets(self) -> None:
         sel = self.ds_table.selected_all()
-        if not sel or not self.ctx.confirm(f"{len(sel)} Datensatz/Datensätze aus der Liste entfernen? Die Dateien bleiben erhalten.", "Datensätze entfernen?"):
+        if not sel:
+            self.ctx.notify("Bitte zuerst mindestens einen Datensatz auswählen.")
             return
-        for d in sel:
-            services.delete_dataset(self.ctx.state, d["id"])
+        names = "\n".join(f"• {d['name']}" for d in sel[:8]) + (f"\n• … und {len(sel) - 8} weitere" if len(sel) > 8 else "")
+        if not self.ctx.confirm(f"Folgende Datensätze aus der Liste entfernen? Die Dateien bleiben erhalten.\n\n{names}", "Datensätze entfernen?"):
+            return
+        removed = 0
+        try:
+            for d in sel:
+                services.delete_dataset(self.ctx.state, d["id"])
+                removed += 1
+        except services.ServiceError as exc:
+            self.ctx.error(str(exc))
+        if removed:
+            self.ctx.notify(f"{removed} Datensatz/Datensätze aus der Liste entfernt.")
         self.ctx.signals.data_changed.emit()
 
     # --- Offene Korpora ---
@@ -142,6 +168,7 @@ class DataView(Page):
         self.cat_table.itemSelectionChanged.connect(self._catalog_selected)
         self.cat_samples = NumberBox(10, 10_000_000, 1000, 500, width=150)
         self.cat_progress = ProgressBar()
+        self.cat_progress.setMinimumWidth(180)
         self.cat_progress.setVisible(False)
         self.cat_btn = PrimaryPushButton(FluentIcon.DOWNLOAD, "Herunterladen")
         self.cat_btn.clicked.connect(self.fetch_corpus)
@@ -193,8 +220,8 @@ class DataView(Page):
         self.tok_name.setFixedWidth(180)
         self.tok_vocab = NumberBox(300, 65536, 8192, 1024)
         self.tok_minfreq = NumberBox(1, 100, 2)
-        train_btn = PrimaryPushButton("Trainieren")
-        train_btn.clicked.connect(self.train_tokenizer)
+        self.train_tok_btn = PrimaryPushButton("Trainieren")
+        self.train_tok_btn.clicked.connect(self.train_tokenizer)
 
         self.insp_input = PlainTextEdit()
         self.insp_input.setPlainText("Hallo! Wie funktioniert ein Byte-Level BPE Tokenizer? def main(): print('TLV')")
@@ -210,7 +237,7 @@ class DataView(Page):
             section("Neuen Tokenizer trainieren"),
             SettingRow(FluentIcon.TAG, "Name", "", self.tok_name),
             SettingRow(FluentIcon.FONT, "Vokabulargröße", "Anzahl Tokens", self.tok_vocab),
-            SettingRow(FluentIcon.FILTER, "Mindesthäufigkeit", "Wie oft ein Paar vorkommen muss", self.tok_minfreq, train_btn),
+            SettingRow(FluentIcon.FILTER, "Mindesthäufigkeit", "Wie oft ein Paar vorkommen muss", self.tok_minfreq, self.train_tok_btn),
             section("Text zerlegen"),
             self.insp_input,
             hrow(self.insp_stats, None, insp_btn),
@@ -219,22 +246,33 @@ class DataView(Page):
 
     def activate_tokenizer(self) -> None:
         t = self.tok_table.selected()
-        if t:
-            self.ctx.state.config_manager.update({"active_tokenizer_path": t["path"]})
-            self.ctx.notify(f"Tokenizer „{t['name']}“ ist jetzt aktiv.")
-            self.ctx.signals.data_changed.emit()
+        if not t:
+            self.ctx.notify("Bitte zuerst einen Tokenizer auswählen.")
+            return
+        self.ctx.state.config_manager.update({"active_tokenizer_path": t["path"]})
+        self.ctx.notify(f"Tokenizer „{t['name']}“ ist jetzt aktiv.")
+        self.ctx.signals.data_changed.emit()
 
     def train_tokenizer(self) -> None:
         st, name, vocab, mf = self.ctx.state, self.tok_name.text().strip(), self.tok_vocab.value(), self.tok_minfreq.value()
-        self.ctx.run(lambda: services.train_tokenizer(st, name=name, vocab_size=vocab, min_frequency=mf),
-                     lambda r: (self.ctx.notify(f"Tokenizer „{r['name']}“ trainiert."), self.ctx.signals.data_changed.emit()), "Trainiere Tokenizer …")
+        self.train_tok_btn.setEnabled(False)
+
+        def done(r: dict[str, Any]) -> None:
+            self.train_tok_btn.setEnabled(True)
+            self.ctx.notify(f"Tokenizer „{r['name']}“ trainiert.")
+            self.ctx.signals.data_changed.emit()
+
+        self.ctx.run(lambda: services.train_tokenizer(st, name=name, vocab_size=vocab, min_frequency=mf), done,
+                     "Trainiere Tokenizer …", on_error=lambda _m: self.train_tok_btn.setEnabled(True))
 
     def inspect(self) -> None:
         text = self.insp_input.toPlainText()
-        if not text:
+        if not text.strip():
+            self.ctx.notify("Bitte zuerst einen Text zum Zerlegen eingeben.")
             return
+        sel = self.tok_table.selected()
         try:
-            res = services.inspect_tokenizer(self.ctx.state, text)
+            res = services.inspect_tokenizer(self.ctx.state, text, tokenizer_path=sel["path"] if sel else None)
         except services.ServiceError as exc:
             self.ctx.error(str(exc))
             return
@@ -245,7 +283,8 @@ class DataView(Page):
             weight = "font-weight:600;" if t["is_special"] else ""
             parts.append(f'<span style="background:{fills[i % len(fills)]};{weight}">{txt}</span>')
         self.insp_out.setHtml(f'<div style="font-family:Consolas; font-size:10pt; line-height:170%;">{"&#8203;".join(parts)}</div>')
-        self.insp_stats.setText(f"{res['token_count']} Tokens  ·  {res['char_count']} Zeichen  ·  {res['chars_per_token']} Zeichen pro Token")
+        self.insp_stats.setText(f"{res['token_count']} Tokens  ·  {res['char_count']} Zeichen  ·  {res['chars_per_token']} Zeichen pro Token"
+                                f"  ·  Tokenizer: {Path(res['tokenizer_path']).stem}")
 
     # --- Shards ---
     def _shards_tab(self) -> QWidget:
@@ -258,8 +297,12 @@ class DataView(Page):
         self.sh_tok.setFixedWidth(220)
         self.sh_val = NumberBox(0.01, 0.5, 0.05, 0.01, decimals=2)
         self.sh_ds = ListWidget()
-        build_btn = PrimaryPushButton("Shards bauen")
-        build_btn.clicked.connect(self.build_shards)
+        # Ganze Zeile (und Leertaste) schaltet das Häkchen – nicht nur das kleine Kästchen
+        self.sh_ds.itemClicked.connect(self._toggle_shard_item)
+        QShortcut(QKeySequence(Qt.Key.Key_Space), self.sh_ds, context=Qt.ShortcutContext.WidgetShortcut,
+                  activated=lambda: self.sh_ds.currentItem() and self._toggle_shard_item(self.sh_ds.currentItem()))
+        self.build_shards_btn = PrimaryPushButton("Shards bauen")
+        self.build_shards_btn.clicked.connect(self.build_shards)
         return _tab(
             (self.shard_table, 0),
             section("Neue Shards bauen"),
@@ -268,17 +311,31 @@ class DataView(Page):
             SettingRow(FluentIcon.PIE_SINGLE, "Validierungsanteil", "Anteil, der nur zur Kontrolle dient", self.sh_val),
             secondary("Rohtext-Datensätze (ohne Auswahl werden alle verwendet):"),
             (self.sh_ds, 1),
-            hrow(None, build_btn),
+            hrow(None, self.build_shards_btn),
         )
+
+    @staticmethod
+    def _toggle_shard_item(item: QListWidgetItem) -> None:
+        checked = item.checkState() == Qt.CheckState.Checked
+        item.setCheckState(Qt.CheckState.Unchecked if checked else Qt.CheckState.Checked)
+
+    def _checked_shard_datasets(self) -> list[str]:
+        return [self.sh_ds.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.sh_ds.count())
+                if self.sh_ds.item(i).checkState() == Qt.CheckState.Checked]
 
     def build_shards(self) -> None:
         st = self.ctx.state
-        ids = [self.sh_ds.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.sh_ds.count())
-               if self.sh_ds.item(i).checkState() == Qt.CheckState.Checked]
+        ids = self._checked_shard_datasets()
         name, tok, val = self.sh_name.text().strip() or "default", self.sh_tok.currentData(), self.sh_val.value()
+        self.build_shards_btn.setEnabled(False)
+
+        def done(r: dict[str, Any]) -> None:
+            self.build_shards_btn.setEnabled(True)
+            self.ctx.notify(f"Shards „{r.get('name', name)}“ gebaut: {fmt_num(r.get('total_train_tokens'))} Tokens.")
+            self.ctx.signals.data_changed.emit()
+
         self.ctx.run(lambda: services.build_shards(st, dataset_ids=ids or None, tokenizer_path=tok, shard_name=name, val_ratio=val),
-                     lambda r: (self.ctx.notify(f"Shards „{name}“ gebaut: {fmt_num(r.get('total_train_tokens'))} Tokens."), self.ctx.signals.data_changed.emit()),
-                     "Baue Binary Shards …")
+                     done, "Baue Binary Shards …", on_error=lambda _m: self.build_shards_btn.setEnabled(True))
 
     # --- Aktualisieren ---
     def refresh(self) -> None:
@@ -301,11 +358,13 @@ class DataView(Page):
             self.sh_tok.setCurrentIndex(max(0, self.sh_tok.findData(want)))
 
         self.shard_table.set_rows(services.list_shards(st), lambda s: [s["name"], fmt_num(s.get("total_train_tokens")), fmt_num(s.get("total_val_tokens")), s["path"]])
+        checked = set(self._checked_shard_datasets())  # Häkchen beim Neuladen behalten
         self.sh_ds.clear()
         for d in self.datasets:
             if d["kind"] == "pretrain":
                 it = QListWidgetItem(f"{d['name']}  ·  {fmt_bytes(d['byte_size'])}")
                 it.setData(Qt.ItemDataRole.UserRole, d["id"])
-                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                it.setCheckState(Qt.CheckState.Unchecked)
+                # Umschalten übernimmt _toggle_shard_item; mit ItemIsUserCheckable würde ein Klick aufs Kästchen doppelt schalten
+                it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+                it.setCheckState(Qt.CheckState.Checked if d["id"] in checked else Qt.CheckState.Unchecked)
                 self.sh_ds.addItem(it)

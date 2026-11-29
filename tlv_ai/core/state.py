@@ -28,6 +28,7 @@ def create_app_state(root: Path | None = None) -> AppState:
     cfg.ensure_directories()
     db = Database(cfg.db_path)
     db.relocate_checkpoints(cfg.checkpoints_path)  # Projekt verschoben/installiert → Pfade nachziehen
+    db.mark_orphaned_runs_stopped()  # beim Start läuft kein Training → abgebrochene Altläufe abschließen
     rag = RAGStore(db)
     runtime = ModelRuntime(db, cfg_mgr)
     agent = AgentEngine(runtime=runtime, db=db, rag=rag, config_manager=cfg_mgr)

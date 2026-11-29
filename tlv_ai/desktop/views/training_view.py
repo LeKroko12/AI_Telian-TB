@@ -38,8 +38,11 @@ VISIBLE = {
     "pretrain": {"out_name", "preset", "shard", "tokenizer", "resume", "steps", "seq_len", "batch", "accum", "lr", "grad_ckpt"},
     "sft": {"out_name", "base", "data_path", "steps", "seq_len", "batch", "accum", "lr", "grad_ckpt"},
     "lora": {"out_name", "base", "data_path", "steps", "seq_len", "batch", "accum", "lr", "lora_rank", "grad_ckpt"},
-    "dpo": {"out_name", "base", "data_path", "steps", "lr", "lora_rank", "beta"},
+    "dpo": {"out_name", "base", "data_path", "steps", "lr", "lora_rank", "beta", "dpo_force"},
 }
+# Wertebereiche je Stage passend zu PretrainConfig/SFTConfig bzw. DPOConfig: (Schritte max, Schritte Standard, LoRA-Rang max, Lernrate max)
+LIMITS = {"dpo": (50_000, 40, 64, 0.01)}
+DEFAULT_LIMITS = (200_000, 100, 128, 0.05)
 
 
 class Metric(QWidget):
@@ -73,9 +76,12 @@ class TrainingView(Page):
         self.bridge.event.connect(self._on_event)
         ctx.state.trainer.add_listener(self.bridge.emit_event)
 
+        self._listed_runs: set[str] = set()
         self.seg = SegmentedWidget()
         for key, label in STAGES:
-            self.seg.addItem(key, label, onClick=lambda k=key: self._set_stage(k))
+            # Kein onClick=lambda k=key: … – PivotItem.itemClicked(bool) würde k mit True überschreiben
+            self.seg.addItem(key, label)
+        self.seg.currentItemChanged.connect(self._set_stage)
         self.seg.setFixedWidth(460)
         self.hint = secondary("")
         self.add(self.seg)
@@ -146,6 +152,9 @@ class TrainingView(Page):
         self.grad_ckpt = SwitchButton()
         self.grad_ckpt.setOnText("An")
         self.grad_ckpt.setOffText("Aus")
+        self.dpo_force = SwitchButton()
+        self.dpo_force.setOnText("An")
+        self.dpo_force.setOffText("Aus")
 
         self.rows: dict[str, SettingRow] = {}
         for key, icon, title, desc, w in (
@@ -163,6 +172,8 @@ class TrainingView(Page):
             ("lr", FluentIcon.SPEED_MEDIUM, "Lernrate", "", self.lr),
             ("lora_rank", FluentIcon.UNIT, "LoRA-Rang", "", self.lora_rank),
             ("beta", FluentIcon.UNIT, "DPO-β", "", self.beta),
+            ("dpo_force", FluentIcon.INFO, "Wenige Präferenzpaare erlauben",
+             "Auch mit weniger als 50 Paaren starten (z. B. Starter-Datensatz) – Ergebnis ist dann wenig aussagekräftig", self.dpo_force),
             ("grad_ckpt", FluentIcon.SAVE, "Speicher sparen", "Gradient Checkpointing – langsamer, braucht weniger VRAM", self.grad_ckpt),
         ):
             row = SettingRow(icon, title, desc, w)
@@ -182,6 +193,11 @@ class TrainingView(Page):
             row.setVisible(key in VISIBLE[stage])
         name, lr, seq = {"pretrain": (f"tlv-{self.preset.currentData()}", 0.0006, 256), "sft": ("tlv-sft", 0.0002, 512),
                          "lora": ("tlv-lora", 0.0002, 512), "dpo": ("tlv-dpo", 0.00005, 512)}[stage]
+        steps_max, steps_default, rank_max, lr_max = LIMITS.get(stage, DEFAULT_LIMITS)
+        self.steps.setRange(1, steps_max)
+        self.steps.setValue(steps_default)
+        self.lora_rank.setRange(1, rank_max)
+        self.lr.setRange(0.000001, lr_max)
         self.out_name.setText(name)
         self.lr.setValue(lr)
         self.seq_len.setValue(seq)
@@ -189,10 +205,13 @@ class TrainingView(Page):
 
     def _fill_data_paths(self) -> None:
         kind = "dpo" if self.stage == "dpo" else "sft"
+        cur = self.data_path.currentData()
         self.data_path.clear()
         self.data_path.addItem("Alle passenden Datensätze", userData="")
         for d in self.ctx.state.db.list_datasets(kind=kind):
             self.data_path.addItem(d["name"], userData=d["stored_path"])
+        if cur:
+            self.data_path.setCurrentIndex(max(0, self.data_path.findData(cur)))
 
     # --- Live-Bereich ---
     def _live(self) -> QWidget:
@@ -247,7 +266,8 @@ class TrainingView(Page):
             if stage == "dpo":
                 config = {"base_checkpoint_id": self.base.currentData(), "dataset_paths": paths, "include_db_feedback": True,
                           "output_name": self.out_name.text().strip() or "tlv-dpo", "beta": self.beta.value(), "use_lora": True,
-                          "lora_rank": self.lora_rank.value(), "steps": self.steps.value(), "lr": self.lr.value()}
+                          "lora_rank": self.lora_rank.value(), "steps": self.steps.value(), "lr": self.lr.value(),
+                          "force": self.dpo_force.isChecked()}
             else:
                 if not paths:
                     self.ctx.error("Keine Chat-Beispiele vorhanden. Importiere zuerst einen SFT-Datensatz.")
@@ -283,13 +303,22 @@ class TrainingView(Page):
 
     def _on_event(self, ev: dict[str, Any]) -> None:
         t, data = ev.get("type"), ev.get("data") or {}
-        if t == "metric":
+        if t == "started":
+            self.refresh_runs()
+        elif t == "metric":
             self._set_running(True)
             self._show_metric(data)
             self.chart.add_point(int(data.get("step", 0)), data.get("train_loss"), data.get("val_loss"))
+            # Der DB-Eintrag entsteht erst nach dem Laden des Modells → beim ersten Messpunkt nachziehen
+            if data.get("run_id") and data["run_id"] not in self._listed_runs:
+                self.refresh_runs()
         elif t == "finished":
             self._set_running(False)
-            self.ctx.notify(f"Training abgeschlossen: {(data.get('checkpoint') or {}).get('id', '')}")
+            ckpt_id = (data.get("checkpoint") or {}).get("id", "")
+            if data.get("status") == "stopped":
+                self.ctx.notify(f"Training gestoppt – Zwischenstand gespeichert: {ckpt_id}")
+            else:
+                self.ctx.notify(f"Training abgeschlossen: {ckpt_id}")
             self.ctx.signals.data_changed.emit()
         elif t == "error":
             self._set_running(False)
@@ -323,16 +352,24 @@ class TrainingView(Page):
             return
         full = self.ctx.state.db.get_training_run(run["id"]) or {}
         metrics = full.get("metrics", [])
-        self.chart.set_points([(m["step"], m.get("train_loss"), m.get("val_loss")) for m in metrics])
+        self.t_start = None
         if metrics:
-            self.t_start = None
+            self.chart.set_points([(m["step"], m.get("train_loss"), m.get("val_loss")) for m in metrics])
             self._show_metric({**metrics[-1], "total_steps": full.get("total_steps")})
+        else:
+            # Lauf ohne Messpunkte (z. B. sofort fehlgeschlagen): alten Verlauf nicht stehen lassen
+            self.chart.clear()
+            for m in (self.m_step, self.m_loss, self.m_val, self.m_ppl, self.m_tps, self.m_vram, self.m_lr):
+                m.set("–")
+            self.sample.setText("")
         self.m_eta.set("–")
 
     # --- Aktualisieren ---
     def refresh_runs(self) -> None:
+        runs = self.ctx.state.db.list_training_runs()
+        self._listed_runs = {r["id"] for r in runs}
         self.runs_table.set_rows(
-            self.ctx.state.db.list_training_runs(),
+            runs,
             lambda r: [fmt_date(r["started_at"]), dict(STAGES).get(r["stage"], r["stage"]), r["preset"], RUN_STATUS.get(r["status"], r["status"]),
                        f"{r['current_step']} / {r['total_steps']}", fmt_loss(r.get("last_train_loss")), fmt_loss(r.get("last_val_loss")),
                        r.get("checkpoint_id") or (r.get("error_message") or "")[:80]],
@@ -357,10 +394,15 @@ class TrainingView(Page):
 
         fill(self.shard, [(f"{s['name']}  ·  {s.get('total_train_tokens', 0) / 1e6:.1f} Mio. Tokens", s["path"]) for s in services.list_shards(st)])
         toks = services.list_tokenizers(st)
+        # Vorher merken: ComboBox.addItem wählt sofort Index 0, danach wäre currentData() nie leer
+        cur_tok = self.tokenizer.currentData()
         fill(self.tokenizer, [(t["name"], t["path"]) for t in toks])
         active_tok = next((t["path"] for t in toks if t["active"]), None)
-        if active_tok and not self.tokenizer.currentData():
-            self.tokenizer.setCurrentIndex(max(0, self.tokenizer.findData(active_tok)))
+        for want in (cur_tok, active_tok):
+            idx = self.tokenizer.findData(want) if want else -1
+            if idx >= 0:
+                self.tokenizer.setCurrentIndex(idx)
+                break
         ckpts = st.db.list_checkpoints()
         fill(self.resume, [(c["name"], c["id"]) for c in ckpts if c["stage"] == "pretrain"], empty="Neu beginnen")
         fill(self.base, [(f"{c['name']}  ·  {c['stage']}", c["id"]) for c in ckpts if c["stage"] != "quantized"])

@@ -12,6 +12,7 @@ from torch.utils.data import DataLoader
 from tlv_ai.core.config import SamplingConfig
 from tlv_ai.data.shards import MemmapPretrainDataset
 from tlv_ai.inference.generator import TextGenerator
+from tlv_ai.inference.quantize import load_quantized_int8
 from tlv_ai.model.transformer import TLVTransformer
 from tlv_ai.tokenizer.bpe import TLVTokenizer
 from tlv_ai.tokenizer.special_tokens import format_chat_prompt
@@ -74,7 +75,11 @@ def compare_checkpoints(
 
     def eval_one(ckpt_dir: Path) -> dict[str, Any]:
         tok = TLVTokenizer.load(ckpt_dir / "tokenizer.json")
-        mod = TLVTransformer.load_pretrained(ckpt_dir, device=dev)
+        if (ckpt_dir / "model_int8.safetensors").exists():
+            mod = load_quantized_int8(ckpt_dir, device=dev)
+        else:
+            mod = TLVTransformer.load_pretrained(ckpt_dir, device=dev)
+        mod.eval()
         gen = TextGenerator(mod, tok, device=dev)
 
         outputs: list[dict[str, Any]] = []

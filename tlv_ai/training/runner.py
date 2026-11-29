@@ -26,18 +26,24 @@ class TrainingJobRunner:
         self._active_run_id: str | None = None
         self._active_stage: str | None = None
         self._last_metric: dict[str, Any] | None = None
+        # Wird schon *vor* dem finished/error-Broadcast zurückgesetzt, damit Listener sofort "nicht aktiv" sehen
+        self._running: bool = False
         self._subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = set()
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
+
+    def _active_locked(self) -> bool:
+        """Nur mit gehaltenem ``self._lock`` aufrufen."""
+        return self._running and self._thread is not None and self._thread.is_alive()
 
     @property
     def is_running(self) -> bool:
         with self._lock:
-            return self._thread is not None and self._thread.is_alive()
+            return self._active_locked()
 
     def status(self) -> dict[str, Any]:
         with self._lock:
             return {
-                "running": self._thread is not None and self._thread.is_alive(),
+                "running": self._active_locked(),
                 "run_id": self._active_run_id,
                 "stage": self._active_stage,
                 "last_metric": self._last_metric,
@@ -82,7 +88,7 @@ class TrainingJobRunner:
 
     def start(self, stage: str, config_payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
+            if self._active_locked():
                 raise RuntimeError(f"Ein Trainingslauf ({self._active_run_id}) ist bereits aktiv.")
             run_id = str(uuid.uuid4())[:12]
             stop_event = threading.Event()
@@ -91,9 +97,17 @@ class TrainingJobRunner:
             self._active_stage = stage
             self._last_metric = None
 
+            def finish() -> None:
+                with self._lock:
+                    if self._active_run_id == run_id:
+                        self._running = False
+
             def worker() -> None:
                 def on_metric(m: dict[str, Any]) -> None:
                     self._broadcast({"type": "metric", "data": m})
+
+                # Aus dem Worker gesendet → feste Reihenfolge started → metric … → finished/error
+                self._broadcast({"type": "started", "data": {"run_id": run_id, "stage": stage}})
 
                 try:
                     if stage == "pretrain":
@@ -119,17 +133,21 @@ class TrainingJobRunner:
                         )
                     else:
                         raise ValueError(f"Unbekannte Trainings-Stage: {stage}")
-                    self._broadcast({"type": "finished", "data": res})
                 except Exception as exc:
+                    finish()
                     self._broadcast({"type": "error", "data": {"run_id": run_id, "error": str(exc)}})
+                    return
+                finish()
+                self._broadcast({"type": "finished", "data": res})
 
+            self._running = True
             self._thread = threading.Thread(target=worker, name=f"tlv-train-{run_id}", daemon=True)
             self._thread.start()
             return {"run_id": run_id, "stage": stage, "status": "started"}
 
     def stop(self) -> bool:
         with self._lock:
-            if self._stop_event is not None and self._thread is not None and self._thread.is_alive():
+            if self._stop_event is not None and self._active_locked():
                 self._stop_event.set()
                 return True
             return False

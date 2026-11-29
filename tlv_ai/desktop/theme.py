@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from typing import Callable
+
+from PySide6.QtCore import QObject, SignalInstance
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import QApplication, QWidget
 from qfluentwidgets import Theme, isDarkTheme, qconfig, setTheme, setThemeColor
+from shiboken6 import isValid
 
 from tlv_ai.desktop.root import load_pref, save_pref
 
@@ -50,6 +54,30 @@ def apply_theme(app: QApplication) -> None:
     setThemeColor(system_accent())
 
 
+def on_theme_change(owner: QObject, fn: Callable[..., object], *signals: SignalInstance) -> None:
+    """Verbindet ``fn`` mit Theme-Signalen und trennt die Verbindung, sobald ``owner`` zerstört wird.
+
+    Ohne diese Abmeldung bleiben Slots an ``qconfig`` hängen und greifen nach ``deleteLater()``
+    auf bereits gelöschte C++-Objekte zu (``RuntimeError: Internal C++ object … already deleted``).
+    """
+    sigs = signals or (qconfig.themeChanged,)
+
+    def guarded(*args: object) -> None:
+        if isValid(owner):
+            fn(*args)
+
+    def cleanup(*_: object) -> None:
+        for sig in sigs:
+            try:
+                sig.disconnect(guarded)
+            except (RuntimeError, TypeError):
+                pass
+
+    for sig in sigs:
+        sig.connect(guarded)
+    owner.destroyed.connect(cleanup)
+
+
 def themed(widget: QWidget, light_qss: str, dark_qss: str) -> None:
     """Eigenes Stylesheet für normale Qt-Widgets, das beim Wechsel Hell/Dunkel mitwechselt."""
 
@@ -57,7 +85,7 @@ def themed(widget: QWidget, light_qss: str, dark_qss: str) -> None:
         widget.setStyleSheet(dark_qss if isDarkTheme() else light_qss)
 
     apply()
-    qconfig.themeChanged.connect(apply)
+    on_theme_change(widget, apply)
 
 
 def pick(light: str, dark: str) -> str:

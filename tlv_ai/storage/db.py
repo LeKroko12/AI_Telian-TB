@@ -423,6 +423,20 @@ class Database:
         with self.connection() as conn:
             conn.execute(f"UPDATE training_runs SET {', '.join(fields)} WHERE id = ?", values)
 
+    def mark_orphaned_runs_stopped(self) -> int:
+        """Schließt Läufe ab, die nach einem App-Absturz/-Abbruch noch auf ``running``/``queued`` stehen.
+
+        Nur beim Start aufrufen – dann kann garantiert kein Training aktiv sein.
+        """
+        now = utc_now()
+        with self.connection() as conn:
+            cur = conn.execute(
+                "UPDATE training_runs SET status = 'stopped', finished_at = COALESCE(finished_at, ?) "
+                "WHERE status IN ('running', 'queued')",
+                (now,),
+            )
+            return cur.rowcount
+
     def add_training_metric(
         self,
         *,

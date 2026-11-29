@@ -45,13 +45,17 @@ class RagView(Page):
         self.ctx = ctx
         self.seg = SegmentedWidget()
         self.stack = QStackedWidget()
+        self._tabs: dict[str, QWidget] = {}
         for key, label, page in (
             ("collections", "Sammlungen", self._collections_tab()),
             ("search", "Suche", self._search_tab()),
             ("notes", "Notizen", self._notes_tab()),
         ):
             self.stack.addWidget(page)
-            self.seg.addItem(key, label, onClick=lambda p=page: self.stack.setCurrentWidget(p))
+            self._tabs[key] = page
+            # Kein onClick=lambda p=page: … – PivotItem.itemClicked(bool) würde p mit True überschreiben
+            self.seg.addItem(key, label)
+        self.seg.currentItemChanged.connect(lambda key: self.stack.setCurrentWidget(self._tabs[key]))
         self.seg.setCurrentItem("collections")
         self.seg.setFixedWidth(360)
         self.add(self.seg)
@@ -97,22 +101,38 @@ class RagView(Page):
 
     def create_collection(self) -> None:
         name = self.new_coll.text().strip()
-        if name:
-            self.ctx.state.rag.ensure_collection(name, "")
-            self.new_coll.clear()
-            self.refresh()
+        if not name:
+            self.ctx.notify("Bitte einen Namen für die neue Sammlung eingeben.")
+            return
+        self.ctx.state.rag.ensure_collection(name, "")
+        self.new_coll.clear()
+        self.ctx.notify(f"Sammlung „{name}“ angelegt.")
+        self.refresh()
 
     def delete_collection(self) -> None:
         c = self.coll_table.selected()
-        if c and self.ctx.confirm(f"Die Sammlung „{c['name']}“ und ihr Index werden gelöscht.", "Sammlung löschen?"):
+        if not c:
+            self.ctx.notify("Bitte zuerst eine Sammlung auswählen.")
+            return
+        if self.ctx.confirm(f"Die Sammlung „{c['name']}“ und ihr Index werden gelöscht.", "Sammlung löschen?"):
             self.ctx.state.rag.delete_collection(c["id"])
+            self.ctx.notify(f"Sammlung „{c['name']}“ gelöscht.")
             self.refresh()
 
     def _index_paths(self, paths: list[str]) -> None:
         st, coll = self.ctx.state, self._target()
 
         def done(res: list[dict[str, Any]]) -> None:
-            self.ctx.notify(f"{sum(int(r.get('files_indexed') or 0) for r in res)} Dokument(e) in „{coll}“ aufgenommen.")
+            indexed = sum(int(r.get("files_indexed") or 0) for r in res)
+            scanned = sum(int(r.get("files_scanned") or 0) for r in res)
+            unchanged = sum(int(r.get("files_skipped_unchanged") or 0) for r in res)
+            if scanned == 0:
+                self.ctx.notify("Keine unterstützten Dateien gefunden – es wurde nichts aufgenommen.")
+            elif indexed == 0 and unchanged:
+                self.ctx.notify(f"Alle {unchanged} Datei(en) sind bereits unverändert in „{coll}“ vorhanden.")
+            else:
+                extra = f" ({unchanged} unverändert übersprungen)" if unchanged else ""
+                self.ctx.notify(f"{indexed} Dokument(e) in „{coll}“ aufgenommen{extra}.")
             self.refresh()
 
         self.ctx.run(lambda: [services.rag_index_path(st, coll, p) for p in paths], done, "Nehme auf …")
@@ -142,12 +162,14 @@ class RagView(Page):
     def _search_tab(self) -> QWidget:
         self.q = SearchLineEdit()
         self.q.setPlaceholderText("Wonach suchst du?")
+        # Ein einziger Suchpfad: Enter und Lupe laufen beide über SearchLineEdit.search() → searchSignal
         self.q.searchSignal.connect(lambda _t: self.search())
-        self.q.returnPressed.connect(self.search)
+        self.q.returnPressed.connect(self.q.search)
         self.q_coll = ComboBox()
         self.q_coll.setFixedWidth(200)
         self.q_k = NumberBox(1, 20, 5, width=70)
         self.results = TextBrowser()
+        self.q.clearSignal.connect(self.results.clear)  # Klick aufs „x“ bzw. Enter auf leerem Feld leert die Treffer
         return _tab(hrow(self.q, self.q_coll, secondary("Treffer", wrap=False), self.q_k), (self.results, 1))
 
     def search(self) -> None:
@@ -188,12 +210,14 @@ class RagView(Page):
 
     def add_memory(self) -> None:
         key, val = self.mem_key.text().strip(), self.mem_val.text().strip()
-        if key and val:
-            services.add_memory(self.ctx.state, key, val)
-            self.mem_key.clear()
-            self.mem_val.clear()
-            self.ctx.notify("Notiz gespeichert.")
-            self.refresh()
+        if not key or not val:
+            self.ctx.notify("Bitte Stichwort und Inhalt angeben.")
+            return
+        services.add_memory(self.ctx.state, key, val)
+        self.mem_key.clear()
+        self.mem_val.clear()
+        self.ctx.notify("Notiz gespeichert.")
+        self.refresh()
 
     # --- Aktualisieren ---
     def refresh(self) -> None:
