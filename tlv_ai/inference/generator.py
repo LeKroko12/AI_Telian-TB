@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import threading
 import time
 from dataclasses import dataclass
@@ -11,6 +12,10 @@ import torch
 import torch.nn.functional as F
 
 from tlv_ai.core.config import SamplingConfig
+from tlv_ai.inference.effort import ThinkBudget
+
+THINK_GRACE_TOKENS = 48  # so viele Tokens darf ein Gedanke über das Budget hinaus, um den Satz zu beenden
+_SENTENCE_ENDS = (".", "!", "?", ":", "\n")
 from tlv_ai.inference.kv_cache import KVCache
 from tlv_ai.model.transformer import TLVTransformer
 from tlv_ai.tokenizer.bpe import TLVTokenizer
@@ -107,7 +112,12 @@ class TextGenerator:
         stop_strings: list[str] | None = None,
         cancel_event: threading.Event | None = None,
         skip_special_tokens: bool = False,
+        min_new_tokens: int = 6,
+        think: ThinkBudget | None = None,
     ) -> Iterator[GenerationChunk]:
+        """Streamt Tokens. Mit `think` steht der Prompt bereits in einem offenen <|think|>-Block:
+        Stop-Tokens sind dort gesperrt, <|/think|> erst ab `think.min_tokens` erlaubt und ab
+        `think.max_tokens` erzwungen. `min_new_tokens` gilt danach für die eigentliche Antwort."""
         cfg = sampling or SamplingConfig()
         was_training = self.model.training
         self.model.eval()
@@ -147,7 +157,19 @@ class TextGenerator:
             next_logits = logits[0, -1, :]
 
             max_steps = min(cfg.max_new_tokens, max(1, max_ctx - len(prompt_ids)))
-            min_new_tokens = min(6, max_steps)
+            special = self.tokenizer.special_ids
+            think_end_id = special.think_end_id
+            in_think = think is not None
+            think_max = think_min = 0
+            if think is not None:
+                # Denken darf höchstens die Hälfte des verfügbaren Budgets belegen – der Rest bleibt für die Antwort
+                think_max = max(1, min(think.max_tokens, max_steps // 2))
+                think_min = min(think.min_tokens, think_max)
+            # Im Denkblock sind alle Steuer-Tokens außer <|/think|> gesperrt (kein Stop, kein Tool-Call mitten im Denken)
+            think_blocked = (set(dataclasses.astuple(special)) | set(stop_ids)) - {think_end_id}
+            think_count = 0
+            answer_count = 0
+            answer_min = min(max(0, min_new_tokens), max_steps)
             for step in range(max_steps):
                 if cancel_event is not None and cancel_event.is_set():
                     elapsed = max(time.perf_counter() - t0, 1e-6)
@@ -161,21 +183,43 @@ class TextGenerator:
                     )
                     return
 
-                step_logits = next_logits
-                if step < min_new_tokens and stop_ids:
-                    step_logits = next_logits.clone()
-                    for sid in stop_ids:
-                        if 0 <= sid < step_logits.numel():
-                            step_logits[sid] = float("-inf")
+                forced: int | None = None
+                blocked: set[int] = set()
+                if in_think:
+                    # Budget erschöpft → Denkblock am nächsten Satzende schließen (spätestens nach THINK_GRACE_TOKENS)
+                    if think_count >= think_max + THINK_GRACE_TOKENS or (
+                        think_count >= think_max and emitted_text.rstrip(" ").endswith(_SENTENCE_ENDS)
+                    ):
+                        forced = think_end_id
+                    else:
+                        blocked = set(think_blocked)
+                        if think_count < think_min:
+                            blocked.add(think_end_id)
+                elif answer_count < answer_min:
+                    blocked = set(stop_ids)
 
-                next_id = sample_next_token(
-                    step_logits,
-                    generated_ids=generated,
-                    sampling=cfg,
-                    generator=rng,
-                )
+                if forced is not None:
+                    next_id = forced
+                else:
+                    step_logits = next_logits
+                    if blocked:
+                        step_logits = next_logits.clone()
+                        for sid in blocked:
+                            if 0 <= sid < step_logits.numel():
+                                step_logits[sid] = float("-inf")
+                    next_id = sample_next_token(
+                        step_logits,
+                        generated_ids=generated,
+                        sampling=cfg,
+                        generator=rng,
+                    )
 
-                if next_id in stop_ids:
+                if in_think:
+                    if next_id == think_end_id:
+                        in_think = False
+                    else:
+                        think_count += 1
+                elif next_id in stop_ids:
                     elapsed = max(time.perf_counter() - t0, 1e-6)
                     yield GenerationChunk(
                         token_id=next_id,
@@ -186,6 +230,8 @@ class TextGenerator:
                         tokens_per_sec=len(generated) / elapsed,
                     )
                     return
+                else:
+                    answer_count += 1
 
                 generated.append(next_id)
                 full_text = self.tokenizer.decode(generated, skip_special_tokens=skip_special_tokens)
@@ -241,6 +287,8 @@ class TextGenerator:
         stop_token_ids: set[int] | None = None,
         stop_strings: list[str] | None = None,
         skip_special_tokens: bool = False,
+        min_new_tokens: int = 6,
+        think: ThinkBudget | None = None,
     ) -> str:
         parts: list[str] = []
         for chunk in self.stream(
@@ -249,6 +297,8 @@ class TextGenerator:
             stop_token_ids=stop_token_ids,
             stop_strings=stop_strings,
             skip_special_tokens=skip_special_tokens,
+            min_new_tokens=min_new_tokens,
+            think=think,
         ):
             if chunk.text:
                 parts.append(chunk.text)

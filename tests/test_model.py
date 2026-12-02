@@ -147,3 +147,35 @@ def test_safetensors_int8_embeddings_and_streaming(tmp_path: Path) -> None:
         oq, _ = q_loaded(inp)
     assert oq.shape == o1.shape
     assert torch.isfinite(oq).all()
+
+
+def test_effort_sampling_and_think_budget() -> None:
+    """Budget Forcing: <|/think|> frühestens nach min_tokens, spätestens nach max_tokens; Low bleibt unverändert."""
+    from tlv_ai.inference.effort import ThinkBudget, effort_sampling, get_effort
+    from tlv_ai.inference.generator import THINK_GRACE_TOKENS
+    from tlv_ai.tokenizer.special_tokens import SPECIAL_TOKENS
+
+    base = SamplingConfig(temperature=0.7, max_new_tokens=512)
+    assert effort_sampling(base, "low") == base
+    assert get_effort(None).level == "low" and get_effort("quatsch").level == "low"
+    med, high = effort_sampling(base, "medium"), effort_sampling(base, "high")
+    assert base.max_new_tokens < med.max_new_tokens < high.max_new_tokens <= 4096
+    assert high.temperature < med.temperature < base.temperature
+
+    torch.manual_seed(5)
+    tok = TLVTokenizer()
+    cfg = _tiny_config(tie=True)
+    cfg.vocab_size = tok.vocab_size
+    gen = TextGenerator(TLVTransformer(cfg), tok, device="cpu")
+    end_id = tok.special_ids.think_end_id
+    control_ids = set(range(len(SPECIAL_TOKENS)))
+    for seed in range(3):
+        samp = SamplingConfig(temperature=1.0, top_k=0, top_p=1.0, min_p=0.0, max_new_tokens=100, seed=seed)
+        chunks = list(gen.stream("<|assistant|>\n<|think|>\n", sampling=samp, think=ThinkBudget(min_tokens=5, max_tokens=12), min_new_tokens=4))
+        ids = [c.token_id for c in chunks if c.token_id >= 0 and not c.finished]
+        assert end_id in ids
+        pos = ids.index(end_id)
+        assert 5 <= pos <= 12 + THINK_GRACE_TOKENS  # Denkblock schließt innerhalb des Budgets (+ Satzende)
+        assert not control_ids & set(ids[:pos])  # kein Stop/Tool-Call mitten im Denken
+        assert ids.count(end_id) == 1
+        assert len(ids) - pos - 1 >= 4 or chunks[-1].finish_reason != "stop_token"

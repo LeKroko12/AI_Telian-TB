@@ -351,6 +351,21 @@ def test_desktop_end_to_end(window: Any, qapp: QApplication, ui_errors: list[str
     ids = [win.sidebar.list.item(i).data(256) for i in range(win.sidebar.list.count())]
     assert cv.conv_id in ids  # neuer Chat erscheint links im Verlauf
 
+    # Effort-Knopf: Standard Low, Auswahl wird gespeichert und an die Engine durchgereicht
+    assert cv.composer.effort_level() == "low"
+    cv.composer._effort_actions["medium"].trigger()
+    assert cv.composer.effort_level() == "medium"
+    assert cv.composer.effort.text() == "Medium"
+    assert state.config_manager.config.effort == "medium"
+    cv.input.setPlainText("Erklär mir etwas.")
+    cv.send()
+    wait_until(qapp, lambda: not cv.generating, timeout=180, errors=ui_errors)
+    conv = state.db.get_conversation(cv.conv_id)
+    assert [m["role"] for m in conv["messages"]][-2:] == ["user", "assistant"]
+    assert conv["messages"][-1]["thought"]  # Medium denkt immer zuerst nach
+    cv.composer._effort_actions["low"].trigger()
+    assert state.config_manager.config.effort == "low"
+
     # Agent-Freigabe-Dialog lässt sich aufbauen
     from tlv_ai.desktop.views.chat_view import ApprovalDialog
 

@@ -7,12 +7,15 @@ import threading
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QKeyEvent, QSyntaxHighlighter, QTextCharFormat
+from PySide6.QtGui import QActionGroup, QColor, QGuiApplication, QKeyEvent, QSyntaxHighlighter, QTextCharFormat
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import (
+    Action,
     BodyLabel,
+    CheckableMenu,
     ComboBox,
     FluentIcon,
+    MenuIndicatorType,
     MessageBoxBase,
     PlainTextEdit,
     PrimaryToolButton,
@@ -21,6 +24,7 @@ from qfluentwidgets import (
     SubtitleLabel,
     TitleLabel,
     ToolTipFilter,
+    TransparentDropDownPushButton,
     TransparentPushButton,
     TransparentTogglePushButton,
     TransparentToolButton,
@@ -31,8 +35,10 @@ from tlv_ai.agent.tools import ToolRequest
 from tlv_ai.desktop import theme
 from tlv_ai.desktop.widgets import Ctx, secondary
 from tlv_ai.desktop.workers import EventBridge
+from tlv_ai.inference.effort import DEFAULT_EFFORT, EFFORT_LEVELS, EFFORT_PROFILES
 
 COLUMN_WIDTH = 780
+EFFORT_ICONS = {"low": FluentIcon.SPEED_OFF, "medium": FluentIcon.SPEED_MEDIUM, "high": FluentIcon.SPEED_HIGH}
 
 
 # --- Dialoge ---
@@ -246,9 +252,10 @@ class AssistantMessage(QWidget):
 
 
 class Composer(QFrame):
-    """Eingabefeld mit Modus, Modell, Gedächtnis-Schalter und Senden/Stopp."""
+    """Eingabefeld mit Modus, Modell, Gedächtnis-Schalter, Effort und Senden/Stopp."""
 
     submit = Signal()
+    effort_changed = Signal(str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -277,12 +284,31 @@ class Composer(QFrame):
         self.memory = TransparentTogglePushButton(FluentIcon.LIBRARY, "Gedächtnis")
         self.memory.setToolTip("Lokales Gedächtnis (RAG) einbeziehen")
         self.memory.installEventFilter(ToolTipFilter(self.memory))
+        self.effort = TransparentDropDownPushButton(EFFORT_ICONS[DEFAULT_EFFORT], EFFORT_PROFILES[DEFAULT_EFFORT].label)
+        self.effort.setToolTip("Effort: wie lange TLV vor der Antwort nachdenkt")
+        self.effort.installEventFilter(ToolTipFilter(self.effort))
+        self._effort_level = DEFAULT_EFFORT
+        self._effort_actions: dict[str, Action] = {}
+        effort_menu = CheckableMenu(parent=self, indicatorType=MenuIndicatorType.RADIO)
+        effort_group = QActionGroup(self)
+        effort_group.setExclusive(True)
+        for level in EFFORT_LEVELS:
+            prof = EFFORT_PROFILES[level]
+            act = Action(EFFORT_ICONS[level], f"{prof.label}  ·  {prof.description}", self)
+            act.setCheckable(True)
+            act.triggered.connect(lambda _checked=False, lv=level: self.set_effort(lv, notify=True))
+            effort_group.addAction(act)
+            effort_menu.addAction(act)
+            self._effort_actions[level] = act
+        self._effort_actions[DEFAULT_EFFORT].setChecked(True)
+        self.effort.setMenu(effort_menu)
         self.send_btn = PrimaryToolButton(FluentIcon.UP)
         self.send_btn.setFixedSize(36, 36)
         self.send_btn.clicked.connect(self.submit.emit)
         row.addWidget(self.mode)
         row.addWidget(self.model)
         row.addWidget(self.memory)
+        row.addWidget(self.effort)
         row.addStretch(1)
         row.addWidget(self.send_btn)
         lay.addLayout(row)
@@ -304,6 +330,19 @@ class Composer(QFrame):
     def _grow(self) -> None:
         doc_h = self.input.document().size().height() * self.input.fontMetrics().lineSpacing()
         self.input.setFixedHeight(int(max(28, min(180, doc_h + 8))))
+
+    def effort_level(self) -> str:
+        return self._effort_level
+
+    def set_effort(self, level: str, notify: bool = False) -> None:
+        if level not in EFFORT_PROFILES:
+            level = DEFAULT_EFFORT
+        self._effort_level = level
+        self.effort.setText(EFFORT_PROFILES[level].label)
+        self.effort.setIcon(EFFORT_ICONS[level])
+        self._effort_actions[level].setChecked(True)
+        if notify:
+            self.effort_changed.emit(level)
 
     def set_busy(self, busy: bool) -> None:
         self.send_btn.setIcon(FluentIcon.PAUSE_BOLD if busy else FluentIcon.UP)
@@ -328,6 +367,7 @@ class ChatView(QWidget):
         self._pending: dict[str, tuple[threading.Event, dict[str, bool]]] = {}
         self._stick = False
         self._filling_models = False
+        self._live_think_steps: set[Any] = set()
 
         self.bridge = EventBridge(self)
         self.bridge.event.connect(self._on_event)
@@ -393,6 +433,8 @@ class ChatView(QWidget):
         cfg = ctx.state.config_manager.config
         self.composer.mode.setCurrentItem(cfg.default_mode)
         self.composer.memory.setChecked(cfg.rag_enabled)
+        self.composer.set_effort(cfg.effort)
+        self.composer.effort_changed.connect(self._effort_chosen)
         ctx.signals.model_changed.connect(self._fill_models)
         ctx.signals.data_changed.connect(self._fill_models)
         self._show_empty(True)
@@ -408,6 +450,11 @@ class ChatView(QWidget):
     def _mode(self) -> str:
         item = self.composer.mode.currentItem()
         return "agent" if item is not None and item.text() == "Agent" else "chat"
+
+    def _effort_chosen(self, level: str) -> None:
+        # Auswahl merken, damit sie auch nach einem Neustart gilt
+        if self.ctx.state.config_manager.config.effort != level:
+            self.ctx.state.config_manager.update({"effort": level})
 
     # --- Modelle ---
     def _fill_models(self) -> None:
@@ -531,6 +578,8 @@ class ChatView(QWidget):
         cancel = threading.Event()
         self.cancel_event = cancel
         conv_id, use_rag, bridge = self.conv_id, self.composer.memory.isChecked(), self.bridge
+        effort = self.composer.effort_level()
+        self._live_think_steps = set()
 
         def approval_cb(req: ToolRequest) -> bool:
             wait = threading.Event()
@@ -550,6 +599,7 @@ class ChatView(QWidget):
                     user_message=text,
                     mode=mode,
                     use_rag=use_rag,
+                    effort=effort,
                     on_event=bridge.emit_event,
                     approval_callback=approval_cb,
                     cancel_event=cancel,
@@ -574,7 +624,17 @@ class ChatView(QWidget):
         t = ev.get("type")
         if t == "token":
             self.stream["content"] += ev.get("text") or ""
+        elif t == "thinking":
+            # Medium/High: Gedankengang live mitschreiben (pro Agent-Schritt ein Absatz)
+            step = ev.get("step")
+            if step not in self._live_think_steps:
+                self._live_think_steps.add(step)
+                if self.stream["thought"]:
+                    self.stream["thought"] += "\n"
+            self.stream["thought"] += ev.get("text") or ""
         elif t == "thought":
+            if ev.get("step") in self._live_think_steps:
+                return  # schon live gestreamt
             self.stream["thought"] = (self.stream["thought"] + "\n" if self.stream["thought"] else "") + (ev.get("text") or "")
         elif t == "rag_context":
             self.stream["rag_sources"] = ev.get("sources") or []

@@ -9,6 +9,7 @@ from typing import Any
 import typer
 import uvicorn
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn, TimeElapsedColumn
 from rich.prompt import Confirm
@@ -24,6 +25,7 @@ from tlv_ai.data.corpora import OPEN_CORPUS_CATALOG, fetch_open_corpus
 from tlv_ai.data.extractors import extract_path
 from tlv_ai.data.shards import build_pretrain_shards
 from tlv_ai.data.sft_mix import build_sft_mix
+from tlv_ai.inference.effort import EFFORT_LEVELS
 from tlv_ai.inference.quantize import quantize_model_int8, save_quantized_int8
 from tlv_ai.model.transformer import TLVTransformer
 from tlv_ai.server.app import create_app
@@ -661,19 +663,22 @@ def cmd_chat(
     checkpoint: str | None = typer.Option(None, help="Checkpoint-ID"),
     workspace: Path | None = typer.Option(None, help="Workspace-Pfad für Agent-Tools"),
     temperature: float = typer.Option(0.7, help="Sampling-Temperatur"),
+    effort: str = typer.Option("low", help="Denkaufwand: low | medium | high"),
 ) -> None:
     """Startet den interaktiven Terminal-Assistenten im Chat- oder Agent-Modus."""
     st = _state()
     conv = st.db.create_conversation(title="CLI-Session", mode=mode, checkpoint_id=checkpoint)
     current_mode = mode
     rag_enabled = rag
+    current_effort = effort.lower() if effort.lower() in EFFORT_LEVELS else "low"
     samp = SamplingConfig(temperature=temperature)
 
     console.print(
         Panel(
             f"[bold cyan]AI_LM_TLV Terminal-Assistent[/bold cyan]\n"
-            f"Modus: [bold]{current_mode}[/bold] | RAG: [bold]{'An' if rag_enabled else 'Aus'}[/bold]\n"
-            f"Befehle: `/mode chat|agent`, `/rag on|off`, `/rag <suche>`, `/ls`, `/read <pfad>`, `/exit`",
+            f"Modus: [bold]{current_mode}[/bold] | RAG: [bold]{'An' if rag_enabled else 'Aus'}[/bold]"
+            f" | Effort: [bold]{current_effort}[/bold]\n"
+            f"Befehle: `/mode chat|agent`, `/effort low|medium|high`, `/rag on|off`, `/rag <suche>`, `/ls`, `/read <pfad>`, `/exit`",
             border_style="cyan",
         )
     )
@@ -682,6 +687,8 @@ def cmd_chat(
         et = ev.get("type")
         if et == "token":
             console.print(ev.get("text", ""), end="", highlight=False)
+        elif et == "thinking":
+            console.print(f"[dim]{escape(ev.get('text', ''))}[/dim]", end="", highlight=False)
         elif et == "rag_context":
             srcs = ", ".join(s["title"] for s in ev.get("sources", [])[:3])
             console.print(f"\n[dim]RAG-Kontext geladen: {srcs}[/dim]")
@@ -714,6 +721,12 @@ def cmd_chat(
                 current_mode = new_m
                 console.print(f"[cyan]Modus gewechselt zu: {current_mode}[/cyan]")
             continue
+        if user_input.startswith("/effort "):
+            new_e = user_input.split(maxsplit=1)[1].strip().lower()
+            if new_e in EFFORT_LEVELS:
+                current_effort = new_e
+                console.print(f"[cyan]Effort gewechselt zu: {current_effort}[/cyan]")
+            continue
         if user_input in ("/rag on", "/rag off"):
             rag_enabled = user_input.endswith("on")
             console.print(f"[cyan]RAG: {'An' if rag_enabled else 'Aus'}[/cyan]")
@@ -728,6 +741,7 @@ def cmd_chat(
                 use_rag=rag_enabled,
                 checkpoint_id=checkpoint,
                 sampling=samp,
+                effort=current_effort,
                 workspace_override=workspace,
                 on_event=on_event,
                 approval_callback=approval_cb,

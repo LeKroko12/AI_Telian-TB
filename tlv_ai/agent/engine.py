@@ -16,6 +16,7 @@ from tlv_ai.agent.permissions import PermissionGuard
 from tlv_ai.agent.prompts import build_system_prompt
 from tlv_ai.agent.tools import ToolRegistry, ToolRequest
 from tlv_ai.core.config import ConfigManager, SamplingConfig
+from tlv_ai.inference.effort import THINK_PREFIX, effort_sampling, get_effort
 from tlv_ai.inference.generator import TextGenerator
 from tlv_ai.inference.quantize import load_quantized_int8
 from tlv_ai.model.transformer import TLVTransformer
@@ -26,6 +27,8 @@ from tlv_ai.tokenizer.special_tokens import format_chat_prompt
 
 _THINK_RE = re.compile(r"<\|think\|>(.*?)<\|/think\|>", re.DOTALL)
 _TOOL_RE = re.compile(r"<\|tool_call\|>(.*?)<\|/tool_call\|>", re.DOTALL)
+_THINK_START = "<|think|>"
+_THINK_END = "<|/think|>"
 
 
 @dataclass
@@ -46,6 +49,11 @@ def parse_assistant_output(raw_text: str) -> ParsedAssistantOutput:
     if m_think:
         thought = m_think.group(1).strip()
         cleaned = _THINK_RE.sub("", cleaned)
+    elif _THINK_START in cleaned:
+        # Nicht geschlossener Denkblock (z. B. abgebrochen): alles danach ist Gedankengang
+        before, _, rest = cleaned.partition(_THINK_START)
+        thought = rest.replace(_THINK_END, "").strip() or None
+        cleaned = before
 
     m_tool = _TOOL_RE.search(cleaned)
     if m_tool:
@@ -240,6 +248,7 @@ class AgentEngine:
         rag_collection: str | None = None,
         checkpoint_id: str | None = None,
         sampling: SamplingConfig | None = None,
+        effort: str | None = None,
         workspace_override: Path | None = None,
         on_event: EventCallback | None = None,
         approval_callback: ApprovalCallback | None = None,
@@ -249,7 +258,8 @@ class AgentEngine:
         cfg = self.config_manager.config
         active_mode = mode or cfg.default_mode
         rag_on = cfg.rag_enabled if use_rag is None else use_rag
-        samp = sampling or cfg.sampling
+        effort_prof = get_effort(effort or cfg.effort)
+        samp = effort_sampling(sampling or cfg.sampling, effort_prof.level)
         emit = on_event or (lambda _: None)
 
         guard, registry = self._build_registry(workspace_override)
@@ -325,18 +335,46 @@ class AgentEngine:
                 rag_context=rag_context_text,
                 add_generation_prompt=True,
             )
+            stream_kwargs: dict[str, Any] = {}
+            prefix = ""
+            if effort_prof.think is not None:
+                # Medium/High: Antwort beginnt im Denkblock, Generator erzwingt das Denkbudget
+                prefix = THINK_PREFIX
+                prompt += prefix
+                stream_kwargs = {"think": effort_prof.think, "min_new_tokens": effort_prof.min_answer_tokens}
             raw_chunks: list[str] = []
+            in_think = bool(prefix)
+            think_buf = ""
+            answer_started = not in_think  # Zeilenumbrüche direkt nach <|/think|> nicht als Antwort streamen
             for chunk in generator.stream(
                 prompt,
                 sampling=samp,
                 cancel_event=cancel_event,
                 skip_special_tokens=False,
+                **stream_kwargs,
             ):
-                if chunk.text:
-                    raw_chunks.append(chunk.text)
-                    emit({"type": "token", "text": chunk.text, "step": step_idx})
+                if not chunk.text:
+                    continue
+                raw_chunks.append(chunk.text)
+                text = chunk.text
+                if in_think:
+                    # Denkphase live als „thinking“ streamen, danach normal als Antwort-Tokens
+                    start = len(think_buf)
+                    think_buf += text
+                    if _THINK_END not in think_buf:
+                        emit({"type": "thinking", "text": text, "step": step_idx})
+                        continue
+                    before, text = think_buf.split(_THINK_END, 1)
+                    if len(before) > start:
+                        emit({"type": "thinking", "text": before[start:], "step": step_idx})
+                    in_think = False
+                if not answer_started:
+                    text = text.lstrip("\r\n")
+                    answer_started = bool(text)
+                if text:
+                    emit({"type": "token", "text": text, "step": step_idx})
 
-            raw_output = "".join(raw_chunks)
+            raw_output = prefix + "".join(raw_chunks)
             parsed = parse_assistant_output(raw_output)
             if parsed.thought:
                 collected_thoughts.append(parsed.thought)

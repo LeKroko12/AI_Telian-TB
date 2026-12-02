@@ -55,6 +55,7 @@ class AppConfig(BaseModel):
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
     default_mode: Literal["chat", "agent"] = "chat"
     rag_enabled: bool = True
+    effort: Literal["low", "medium", "high"] = "low"  # Denkaufwand im Chat (siehe inference/effort.py)
     rag_top_k: int = Field(default=5, ge=1, le=20)
     sampling: SamplingConfig = Field(default_factory=SamplingConfig)
     permissions: PermissionPolicy = Field(default_factory=PermissionPolicy)

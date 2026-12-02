@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Literal, TypeVar
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -120,6 +120,7 @@ class ChatSyncReq(BaseModel):
     rag_collection: str | None = None
     checkpoint_id: str | None = None
     sampling: SamplingConfig | None = None
+    effort: Literal["low", "medium", "high"] | None = None
 
 
 class FeedbackReq(BaseModel):
@@ -437,6 +438,7 @@ def create_app(root: Path | None = None, state: AppState | None = None) -> FastA
                 rag_collection=req.rag_collection,
                 checkpoint_id=req.checkpoint_id,
                 sampling=req.sampling,
+                effort=req.effort,
             )
             return {"conversation_id": cid, "message": msg}
         except Exception as exc:
@@ -539,6 +541,7 @@ def create_app(root: Path | None = None, state: AppState | None = None) -> FastA
                             rag_collection=send_payload.get("rag_collection"),
                             checkpoint_id=send_payload.get("checkpoint_id"),
                             sampling=sampling_obj,
+                            effort=send_payload.get("effort"),
                             on_event=on_event,
                             approval_callback=approval_cb,
                             cancel_event=cancel_ev,

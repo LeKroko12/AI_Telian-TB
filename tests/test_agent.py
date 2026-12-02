@@ -153,3 +153,61 @@ def test_unified_compact_agent_prompt_and_sft_generator(tmp_path: Path) -> None:
     has_no_tool = any(all(not m.get("tool_call") for m in s["messages"]) for s in samples)
     has_rejected = any(any(m.get("role") == "tool" and '"ok": false' in m.get("content", "").lower() for m in s["messages"]) for s in samples)
     assert has_tool and has_no_tool and has_rejected
+
+
+def test_parse_unclosed_think_block() -> None:
+    parsed = parse_assistant_output("<|think|>\nIch überlege noch")
+    assert parsed.thought == "Ich überlege noch"
+    assert parsed.content == ""
+
+
+def test_effort_medium_prefills_think_and_streams_thinking(tmp_path: Path) -> None:
+    """Medium/High: Prompt endet im offenen Denkblock, Denkphase kommt als 'thinking'-Events."""
+    from tlv_ai.inference.effort import EFFORT_PROFILES, THINK_PREFIX
+
+    seen: dict = {}
+
+    class _ThinkGen:
+        def stream(self, prompt: str, **kwargs):
+            seen["prompt"] = prompt
+            seen["kwargs"] = kwargs
+            for part in ("Erst ", "überlegen.", "<|/think|>", "\nDie ", "Antwort."):
+                yield GenerationChunk(token_id=1, text=part)
+            yield GenerationChunk(token_id=-1, text="", finished=True)
+
+    cfg_mgr = ConfigManager(root=tmp_path)
+    db = Database(cfg_mgr.config.db_path)
+    engine = AgentEngine(runtime=ModelRuntime(db, cfg_mgr), db=db, rag=RAGStore(db), config_manager=cfg_mgr)
+    conv = db.create_conversation(title="Effort", mode="chat")
+    events: list[dict] = []
+    msg = engine.run_turn(
+        conversation_id=conv["id"],
+        user_message="Warum ist der Himmel blau?",
+        mode="chat",
+        use_rag=False,
+        effort="medium",
+        on_event=events.append,
+        generator_override=_ThinkGen(),
+    )
+    assert seen["prompt"].endswith("<|assistant|>\n" + THINK_PREFIX)
+    assert seen["kwargs"]["think"] == EFFORT_PROFILES["medium"].think
+    assert seen["kwargs"]["min_new_tokens"] == EFFORT_PROFILES["medium"].min_answer_tokens
+    assert seen["kwargs"]["sampling"].max_new_tokens > cfg_mgr.config.sampling.max_new_tokens
+    thinking = "".join(e["text"] for e in events if e["type"] == "thinking")
+    tokens = "".join(e["text"] for e in events if e["type"] == "token")
+    assert thinking == "Erst überlegen."
+    assert tokens == "Die Antwort."
+    assert msg["thought"] == "Erst überlegen."
+    assert msg["content"] == "Die Antwort."
+
+    # Low (Standard aus der Config) bleibt beim bisherigen Verhalten
+    engine.run_turn(
+        conversation_id=conv["id"],
+        user_message="Und jetzt kurz?",
+        mode="chat",
+        use_rag=False,
+        generator_override=_ThinkGen(),
+    )
+    assert not seen["prompt"].endswith(THINK_PREFIX)
+    assert "think" not in seen["kwargs"]
+    assert seen["kwargs"]["sampling"] == cfg_mgr.config.sampling
