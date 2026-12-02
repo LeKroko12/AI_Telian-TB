@@ -1,4 +1,5 @@
 # AI_LM_TLV — 100 % Lokale From-Scratch-KI
+# UNOPTIMIERT, SEHR KLEIN, NICHT FÜR WICHTGE AKTIVITÄTEN NUTZEN, NICHT GLAUBEN WAS DIE KI SAGT !!!
 
 **AI_LM_TLV** ist ein vollständig eigenständiges, 100 % lokal laufendes KI-System von Grund auf — ohne Cloud-APIs, ohne fremde vortrainierte Modellgewichte und mit voller Kontrolle über Tokenizer, Architektur, Daten, Training, lokales Langzeitgedächtnis (RAG) und Agent-Berechtigungen.
 
